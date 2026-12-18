@@ -3,6 +3,7 @@ name = "mcctl-rs"
 version = "1.2.0"
 edition = "2024"
 description = "Fast Rust/ratatui terminal UI for the mcctl Minecraft server manager"
+publish = false
 
 [dependencies]
 ratatui = "0.30.2"
