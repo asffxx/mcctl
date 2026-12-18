@@ -1,6 +1,7 @@
 //! Check GitHub releases for a newer mcctl and replace the running binary.
 
 use serde_json::Value;
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -22,29 +23,73 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn version_parts(version: &str) -> Vec<u64> {
-    version
-        .trim()
-        .trim_start_matches('v')
-        .split('.')
-        .map(|part| {
-            part.split(['-', '+'])
-                .next()
-                .unwrap_or("0")
-                .parse()
-                .unwrap_or(0)
-        })
-        .collect()
+#[derive(Debug, PartialEq, Eq)]
+enum Identifier {
+    Number(u64),
+    Text(String),
 }
 
-/// `latest` is strictly newer than `current`.
+#[derive(Debug, PartialEq, Eq)]
+struct Version {
+    core: Vec<u64>,
+    pre: Vec<Identifier>,
+}
+
+/// Parse `v1.2.3-rc.1+build` following Semantic Versioning 2.0.0.
+/// Build metadata is ignored for precedence.
+fn parse_version(text: &str) -> Version {
+    let text = text.trim().trim_start_matches('v');
+    let text = text.split('+').next().unwrap_or(text);
+    let (core, pre) = text.split_once('-').unwrap_or((text, ""));
+    Version {
+        core: core.split('.').map(|p| p.parse().unwrap_or(0)).collect(),
+        pre: pre
+            .split('.')
+            .filter(|p| !p.is_empty())
+            .map(|p| match p.parse::<u64>() {
+                Ok(n) => Identifier::Number(n),
+                Err(_) => Identifier::Text(p.to_string()),
+            })
+            .collect(),
+    }
+}
+
+fn compare_versions(a: &Version, b: &Version) -> Ordering {
+    let len = a.core.len().max(b.core.len());
+    let mut a_core = a.core.clone();
+    let mut b_core = b.core.clone();
+    a_core.resize(len, 0);
+    b_core.resize(len, 0);
+    match a_core.cmp(&b_core) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    match (a.pre.is_empty(), b.pre.is_empty()) {
+        (true, true) => Ordering::Equal,
+        // A release outranks any pre-release of the same version.
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (x, y) in a.pre.iter().zip(b.pre.iter()) {
+                let ord = match (x, y) {
+                    (Identifier::Number(n), Identifier::Number(m)) => n.cmp(m),
+                    // Numeric identifiers sort before text ones.
+                    (Identifier::Number(_), Identifier::Text(_)) => Ordering::Less,
+                    (Identifier::Text(_), Identifier::Number(_)) => Ordering::Greater,
+                    (Identifier::Text(x), Identifier::Text(y)) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.pre.len().cmp(&b.pre.len())
+        }
+    }
+}
+
+/// `latest` is strictly newer than `current`, using semver precedence.
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    let mut a = version_parts(latest);
-    let mut b = version_parts(current);
-    let len = a.len().max(b.len());
-    a.resize(len, 0);
-    b.resize(len, 0);
-    a > b
+    compare_versions(&parse_version(latest), &parse_version(current)) == Ordering::Greater
 }
 
 fn asset_matches(name: &str) -> bool {
@@ -352,6 +397,15 @@ mod tests {
         assert!(is_newer("2", "1.9.9"));
         assert!(!is_newer("1.0.0", "1.0.0"));
         assert!(!is_newer("0.9.9", "1.0.0"));
+        // Pre-releases rank below the final release (semver 2.0.0).
+        assert!(is_newer("1.0.1", "1.0.1-rc1"));
+        assert!(!is_newer("1.0.1-rc1", "1.0.1"));
+        assert!(is_newer("1.0.1-rc2", "1.0.1-rc1"));
+        assert!(is_newer("1.0.1-beta", "1.0.1-alpha"));
+        assert!(is_newer("1.0.1-alpha.2", "1.0.1-alpha.1"));
+        assert!(!is_newer("1.0.1-alpha", "1.0.1-alpha.1"));
+        // Build metadata never affects precedence.
+        assert!(!is_newer("1.0.0+build2", "1.0.0+build1"));
     }
 
     #[test]
