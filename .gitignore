@@ -1,0 +1,8 @@
+# Rust build output
+/target/
+
+# Editor / OS junk
+*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
