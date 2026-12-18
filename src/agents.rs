@@ -1,6 +1,7 @@
 //! Tunnel/proxy agent detection across platforms (Linux /proc, Windows
 //! sysinfo) plus URL search in logs/configs.
 use crate::config::Config;
+use std::collections::HashMap;
 use std::process::Command;
 
 #[derive(Debug, Clone, Default)]
@@ -54,62 +55,77 @@ const BINARIES: &[&str] = &[
     "localtunnel",
 ];
 
+/// Listening TCP ports for every process, keyed by PID. One `ss` call per
+/// scan instead of one per detected agent.
 #[cfg(unix)]
-fn listening_ports(pid: u32) -> Vec<u16> {
+fn listening_ports() -> HashMap<u32, Vec<u16>> {
+    let mut map: HashMap<u32, Vec<u16>> = HashMap::new();
     let out = match Command::new("ss").args(["-H", "-tlnp"]).output() {
         Ok(o) => o,
-        Err(_) => return Vec::new(),
+        Err(_) => return map,
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    let needle = format!("pid={},", pid);
-    let mut ports = Vec::new();
     for line in text.lines() {
-        if !line.contains(&needle) {
+        let Some(port) = line
+            .split_whitespace()
+            .nth(3)
+            .and_then(|addr| addr.rsplit(':').next())
+            .and_then(|p| p.parse::<u16>().ok())
+        else {
             continue;
-        }
-        if let Some(addr) = line.split_whitespace().nth(3)
-            && let Some(port) = addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
-            && !ports.contains(&port)
-        {
-            ports.push(port);
-        }
-        if ports.len() >= 8 {
-            break;
+        };
+        let mut rest = line;
+        while let Some(i) = rest.find("pid=") {
+            rest = &rest[i + 4..];
+            let pid: u32 = rest
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            let ports = map.entry(pid).or_default();
+            if !ports.contains(&port) && ports.len() < 8 {
+                ports.push(port);
+            }
         }
     }
-    ports
+    map
 }
 
 #[cfg(windows)]
-fn listening_ports(pid: u32) -> Vec<u16> {
+fn listening_ports() -> HashMap<u32, Vec<u16>> {
+    let mut map: HashMap<u32, Vec<u16>> = HashMap::new();
     let out = match Command::new("netstat").args(["-ano", "-p", "TCP"]).output() {
         Ok(o) => o,
-        Err(_) => return Vec::new(),
+        Err(_) => return map,
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    let pid_text = pid.to_string();
-    let mut ports = Vec::new();
     for line in text.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 5 || !cols[0].eq_ignore_ascii_case("TCP") {
             continue;
         }
-        if cols[3] != "LISTENING" || cols[4] != pid_text {
+        if cols[3] != "LISTENING" {
             continue;
         }
-        if let Some(port) = cols[1]
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            && !ports.contains(&port)
-        {
+        let (Ok(pid), Some(port)) = (
+            cols[4].parse::<u32>(),
+            cols[1]
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.parse::<u16>().ok()),
+        ) else {
+            continue;
+        };
+        let ports = map.entry(pid).or_default();
+        if !ports.contains(&port) && ports.len() < 8 {
             ports.push(port);
         }
-        if ports.len() >= 8 {
-            break;
-        }
     }
-    ports
+    map
 }
 
 /// Match one process against the known agent signatures.
@@ -144,6 +160,7 @@ fn match_agent(exe: &str, args: &[String], lower: &str) -> Option<(&'static str,
 }
 
 pub fn detect_agents(_cfg: &Config) -> Vec<Agent> {
+    let ports = listening_ports();
     let mut found: Vec<Agent> = Vec::new();
     for p in crate::core::raw_processes() {
         if p.argv.is_empty() {
@@ -156,7 +173,7 @@ pub fn detect_agents(_cfg: &Config) -> Vec<Agent> {
                 pid: p.pid,
                 name: agent_name.to_string(),
                 kind: kind.to_string(),
-                ports: listening_ports(p.pid),
+                ports: ports.get(&p.pid).cloned().unwrap_or_default(),
                 cmd,
                 cwd: p.cwd,
                 rss_kb: p.rss_kb,
@@ -201,52 +218,90 @@ pub fn public_urls(cfg: &Config) -> Vec<String> {
     }
     let mut urls: Vec<String> = Vec::new();
     for path in paths {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        for keyword in [
-            "playit.gg",
-            "trycloudflare.com",
-            "ngrok",
-            "loca.lt",
-            "localhostrun.org",
-            "bore.pub",
-            "frp.cloud",
-            "theworkpc.com",
-        ] {
-            let mut rest = text.as_str();
-            while let Some(idx) = rest.find(keyword) {
-                let after = idx + keyword.len();
-                // Only treat it as a URL when an http token sits immediately
-                // before the keyword. Checking the gap prevents an unrelated
-                // link ("see https://example.com for ngrok notes") from being
-                // glued to the keyword.
-                if let Some(start) = rest[..idx].rfind("http") {
-                    let gap = &rest[start..idx];
-                    let same_token = !gap.chars().any(|c| {
-                        c.is_whitespace() || c == '"' || c == '\'' || c == '(' || c == ')'
-                    });
-                    if same_token {
-                        let end = rest[start..]
-                            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')')
-                            .map(|e| start + e)
-                            .unwrap_or(rest.len());
-                        let candidate = rest[start..end]
-                            .trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '"', '\''])
-                            .to_string();
-                        if candidate.contains(keyword) && !urls.contains(&candidate) {
-                            urls.push(candidate);
-                            if urls.len() >= 12 {
-                                return urls;
-                            }
-                        }
+        for candidate in cached_urls(&path) {
+            if !urls.contains(&candidate) {
+                urls.push(candidate);
+                if urls.len() >= 12 {
+                    return urls;
+                }
+            }
+        }
+    }
+    urls
+}
+
+/// URLs mentioned in one file, cached on its mtime: the worker rescans every
+/// few seconds but log files only change while a tunnel is active.
+type UrlCache = std::sync::Mutex<HashMap<std::path::PathBuf, (u64, Vec<String>)>>;
+
+fn cached_urls(path: &std::path::Path) -> Vec<String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<UrlCache> = OnceLock::new();
+    let stamp = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = match cache.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some((cached_stamp, urls)) = guard.get(path)
+        && *cached_stamp == stamp
+    {
+        return urls.clone();
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let urls = scan_urls(&text);
+    guard.insert(path.to_path_buf(), (stamp, urls.clone()));
+    urls
+}
+
+fn scan_urls(text: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for keyword in [
+        "playit.gg",
+        "trycloudflare.com",
+        "ngrok",
+        "loca.lt",
+        "localhostrun.org",
+        "bore.pub",
+        "frp.cloud",
+        "theworkpc.com",
+    ] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(keyword) {
+            let after = idx + keyword.len();
+            // Only treat it as a URL when an http token sits immediately
+            // before the keyword. Checking the gap prevents an unrelated
+            // link ("see https://example.com for ngrok notes") from being
+            // glued to the keyword.
+            if let Some(start) = rest[..idx].rfind("http") {
+                let gap = &rest[start..idx];
+                let same_token = !gap
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '(' || c == ')');
+                if same_token {
+                    let end = rest[start..]
+                        .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')')
+                        .map(|e| start + e)
+                        .unwrap_or(rest.len());
+                    let candidate = rest[start..end]
+                        .trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '"', '\''])
+                        .to_string();
+                    if candidate.contains(keyword) && !urls.contains(&candidate) {
+                        urls.push(candidate);
                     }
                 }
-                rest = &rest[after..];
-                if rest.is_empty() {
-                    break;
-                }
+            }
+            rest = &rest[after..];
+            if rest.is_empty() {
+                break;
             }
         }
     }

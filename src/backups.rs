@@ -2,7 +2,9 @@
 use crate::config::Config;
 use crate::core::read_properties;
 use chrono::Local;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 const SKIP: &[&str] = &["session.lock", "cache", ".mixin.out", "latest.log"];
 
@@ -62,6 +64,32 @@ fn dir_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+/// `dir_size` walks the whole tree; the worker calls `list_backups` every few
+/// seconds, so cache sizes keyed on the directory mtime. Backups are immutable
+/// once written, which makes the mtime a good invalidation stamp.
+fn dir_size_cached(path: &Path) -> u64 {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u64)>>> = OnceLock::new();
+    let stamp = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match cache.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some((cached_stamp, size)) = guard.get(path)
+        && *cached_stamp == stamp
+    {
+        return *size;
+    }
+    let size = dir_size(path);
+    guard.insert(path.to_path_buf(), (stamp, size));
+    size
 }
 
 pub fn root(cfg: &Config) -> PathBuf {
@@ -167,7 +195,7 @@ pub fn list_backups(cfg: &Config) -> Vec<BackupInfo> {
             out.push(BackupInfo {
                 name,
                 created,
-                size: dir_size(&path),
+                size: dir_size_cached(&path),
                 full: path.join("mods").is_dir(),
                 path,
             });

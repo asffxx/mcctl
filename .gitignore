@@ -6,3 +6,10 @@
 *.pdb
 .DS_Store
 Thumbs.db
+
+# Agent / tooling files
+AGENTS.md
+graphify-out/
+.opencode/
+opencode.json
+.gitattributes
