@@ -1,8 +1,13 @@
 [advisories]
-vulnerability = "deny"
-unmaintained = "warn"
+# Vulnerabilities, unsound and notice advisories are always errors now;
+# only these knobs remain configurable.
+unmaintained = "workspace"
 yanked = "deny"
-notice = "warn"
+ignore = [
+  # chrono is unmaintained but has no fixed release; it only formats local
+  # timestamps here, so the risk is accepted until a replacement lands.
+  { id = "RUSTSEC-2026-0543", reason = "no safe upgrade available" },
+]
 
 [licenses]
 allow = [
@@ -13,8 +18,11 @@ allow = [
   "ISC",
   "Unicode-3.0",
   "Zlib",
+  "MPL-2.0",
 ]
 confidence-threshold = 0.8
+# Unpublished application: its own manifest carries no SPDX license.
+private = { ignore = true }
 
 [bans]
 multiple-versions = "warn"
