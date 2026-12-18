@@ -16,6 +16,7 @@ mcctl is a fast terminal app for managing a Minecraft server: status, players, c
 - Finds tunnel agents (playit, ngrok, cloudflared, FRP, SSH, ...) and copies your public URL.
 - Lets you pick a server icon, server folder or Java binary with the native file dialog.
 - Runs Doctor checks for Java, EULA, world, tmux/RCON and config.
+- Checks GitHub for a newer release and can update itself.
 
 ## Why it is convenient
 

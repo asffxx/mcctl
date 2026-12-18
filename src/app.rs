@@ -6,6 +6,7 @@ use crate::core::{self, Ping, PlayerEvent, ProcInfo};
 use crate::dialog::{self, FileFilter};
 use crate::icons;
 use crate::themes::{self, Palette};
+use crate::update::{self, UpdateInfo};
 use chrono::Local;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{
@@ -138,6 +139,10 @@ enum Msg {
     Notify(String),
     /// Non-forced stop did not finish in time; offer a hard kill.
     StopTimeout,
+    /// Update check finished (`None` means up to date).
+    UpdateAvailable(Option<UpdateInfo>),
+    /// Self-update finished.
+    UpdateDone(Result<String, String>),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -728,6 +733,8 @@ pub struct App {
     /// Last selected backup row, so the pinned "restore selected" action works
     /// even when the cursor has moved onto the action row.
     selected_backup: Option<String>,
+    /// Newer release found by the update checker.
+    update: Option<UpdateInfo>,
     /// Set while a start request is in flight, before the server process
     /// appears in the process scan. Cleared once online, stopped, or timed out.
     starting_since: Option<Instant>,
@@ -832,6 +839,7 @@ impl App {
             show_advanced: false,
             advanced_rect: None,
             selected_backup: None,
+            update: None,
             starting_since: None,
             icon_preview: None,
             icon_preview_rects: Vec::new(),
@@ -941,6 +949,13 @@ impl App {
                 }
                 actions.push(Row::action("backup", "create backup", "backup_new"));
                 actions.push(Row::action("console", "open console", "console"));
+                if let Some(info) = &self.update {
+                    actions.push(Row::action(
+                        "update",
+                        format!("update to v{}", info.version),
+                        "update_apply",
+                    ));
+                }
                 let activity = if self.snapshot.events.is_empty() {
                     vec![Row::plain("activity", "no player events yet")]
                 } else {
@@ -1294,6 +1309,26 @@ impl App {
                         ],
                     },
                 ];
+                if let Some(section) = sections.iter_mut().find(|s| s.title == "ACTIONS") {
+                    section.rows.insert(
+                        0,
+                        Row::action(
+                            "check",
+                            format!("check for updates  (v{})", update::current_version()),
+                            "update_check",
+                        ),
+                    );
+                    if let Some(info) = &self.update {
+                        section.rows.insert(
+                            1,
+                            Row::action(
+                                "update",
+                                format!("install update  v{}", info.version),
+                                "update_apply",
+                            ),
+                        );
+                    }
+                }
                 // While editing a field, show the live edit buffer in its row.
                 if let InputTarget::Field(field) = &self.input {
                     for section in &mut sections {
@@ -1687,6 +1722,8 @@ impl App {
                 });
             }
             "backup_new" => self.spawn_work(|cfg| backups::create_backup(cfg, "", false)),
+            "update_check" => self.check_updates(true),
+            "update_apply" => self.request_update(),
             "console" => self.goto(View::Console),
             "scan" => self.refresh_agents(),
             "autodetect" => {
@@ -1926,7 +1963,16 @@ impl App {
             self.dirty = true;
             return;
         }
-        if action == "force_stop" {
+        if let Some(version) = action.strip_prefix("update:") {
+            if let Some(info) = self.update.clone().filter(|i| i.version == version) {
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let result = update::apply_update(&info);
+                    let _ = tx.send(Msg::UpdateDone(result));
+                });
+                self.notify("downloading update…");
+            }
+        } else if action == "force_stop" {
             self.spawn_work(|cfg| core::stop_server(cfg, true));
         } else if action == "prune" {
             let keep = self.cfg().backup_keep;
@@ -2266,6 +2312,37 @@ impl App {
         self.dirty = true;
     }
 
+    /// Ask GitHub for the latest release in the background.
+    fn check_updates(&mut self, manual: bool) {
+        if manual {
+            self.notify("checking for updates…");
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let msg = match update::check_for_updates() {
+                Ok(info) => Msg::UpdateAvailable(info),
+                Err(e) if manual => Msg::Notify(format!("error: {}", e)),
+                // A failed background check should not interrupt the user.
+                Err(_) => Msg::UpdateAvailable(None),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Ask before replacing the binary.
+    fn request_update(&mut self) {
+        if let Some(info) = self.update.clone() {
+            self.confirm = Some((
+                format!(
+                    "Update to v{}? mcctl replaces its binary; restart after.",
+                    info.version
+                ),
+                format!("update:{}", info.version),
+            ));
+            self.dirty = true;
+        }
+    }
+
     fn complete_command(&mut self) {
         // Nothing to complete while the cursor sits after whitespace.
         if self.console_input.ends_with(char::is_whitespace) {
@@ -2350,6 +2427,23 @@ impl App {
                         "Server did not stop in time. Force kill it?".into(),
                         "force_stop".into(),
                     ));
+                    self.dirty = true;
+                }
+                Msg::UpdateAvailable(info) => {
+                    if let Some(info) = &info {
+                        self.notify(format!("update available  v{}", info.version));
+                    }
+                    self.update = info;
+                    self.dirty = true;
+                }
+                Msg::UpdateDone(result) => {
+                    match result {
+                        Ok(text) => {
+                            self.update = None;
+                            self.notify(text);
+                        }
+                        Err(e) => self.notify(format!("error: {}", e)),
+                    }
                     self.dirty = true;
                 }
                 Msg::Notify(text) => {
@@ -2554,6 +2648,8 @@ fn worker_loop(cfg: Arc<RwLock<Config>>, tx: Sender<Msg>) {
 // ---------- rendering ----------
 
 pub fn run(mut app: App, mut terminal: Term) -> std::io::Result<()> {
+    update::cleanup_leftovers();
+    app.check_updates(false);
     while app.running {
         app.handle_events()?;
         app.drain_messages();
@@ -5029,6 +5125,41 @@ mod tests {
             .collect();
         std::fs::write(dir.join("server.properties"), text).unwrap();
         dir
+    }
+
+    #[test]
+    fn update_available_is_shown_and_asks_first() {
+        let mut app = App::new(Config::default());
+        app.update = Some(UpdateInfo {
+            version: "9.9.9".into(),
+            tag: "v9.9.9".into(),
+            asset_name: "mcctl-linux-x86_64.tar.gz".into(),
+            asset_url: String::new(),
+            notes: String::new(),
+        });
+        app.goto(View::Dash);
+        let dash: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            dash.iter()
+                .any(|r| r.action.as_deref() == Some("update_apply"))
+        );
+        app.goto(View::Settings);
+        let settings: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            settings
+                .iter()
+                .any(|r| r.action.as_deref() == Some("update_check"))
+        );
+        assert!(
+            settings
+                .iter()
+                .any(|r| r.action.as_deref() == Some("update_apply"))
+        );
+        // Applying always goes through a confirmation first.
+        app.action("update_apply");
+        let (question, action) = app.confirm.clone().unwrap();
+        assert!(question.contains("9.9.9"));
+        assert_eq!(action, "update:9.9.9");
     }
 
     #[test]

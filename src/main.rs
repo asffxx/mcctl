@@ -7,6 +7,7 @@ mod core;
 mod dialog;
 mod icons;
 mod themes;
+mod update;
 
 use config::Config;
 use crossterm::cursor::Show;
