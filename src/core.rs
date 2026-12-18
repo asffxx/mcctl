@@ -441,13 +441,40 @@ pub fn latest_log(cfg: &Config) -> PathBuf {
 }
 
 pub fn tail_lines(path: &PathBuf, n: usize) -> Vec<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => text
-            .lines()
-            .skip(text.lines().count().saturating_sub(n))
-            .map(str::to_string)
-            .collect(),
-        Err(_) => Vec::new(),
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // Read backwards in growing chunks instead of loading the whole file:
+    // latest.log can be many megabytes on a long session.
+    let mut chunk = 64 * 1024u64;
+    loop {
+        let start = len.saturating_sub(chunk);
+        if file.seek(std::io::SeekFrom::Start(start)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let mut slice: &[u8] = &buf;
+        if start > 0 {
+            // We began mid-file: drop the partial first line.
+            match slice.iter().position(|&b| b == b'\n') {
+                Some(i) => slice = &slice[i + 1..],
+                None => slice = &[],
+            }
+        }
+        let text = String::from_utf8_lossy(slice);
+        let count = text.lines().count();
+        if count >= n || start == 0 {
+            return text
+                .lines()
+                .skip(count.saturating_sub(n))
+                .map(str::to_string)
+                .collect();
+        }
+        chunk *= 4;
     }
 }
 

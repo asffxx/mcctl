@@ -1,12 +1,75 @@
 //! Check GitHub releases for a newer mcctl and replace the running binary.
 
+use crate::config::Config;
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// GitHub repository that publishes releases.
 pub const REPO: &str = "asffxx/mcctl";
+
+/// The background update check hits the network; once a day is plenty.
+const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn check_stamp_path() -> PathBuf {
+    Config::path().with_file_name("last_update_check")
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// True when the last automatic check is recent enough to skip this launch.
+pub fn recently_checked() -> bool {
+    let Ok(text) = std::fs::read_to_string(check_stamp_path()) else {
+        return false;
+    };
+    let Ok(at) = text.trim().parse::<u64>() else {
+        return false;
+    };
+    now_secs().saturating_sub(at) < CHECK_INTERVAL.as_secs()
+}
+
+/// Record a successful check so the next launches stay quiet.
+pub fn mark_checked() {
+    let path = check_stamp_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, now_secs().to_string());
+}
+
+fn notes_path() -> PathBuf {
+    Config::path().with_file_name("update_notes.json")
+}
+
+/// Keep release notes the user closed before reading, so Settings can show
+/// them again later.
+pub fn save_notes(version: &str, notes: &str) {
+    let path = notes_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let data = serde_json::json!({ "version": version, "notes": notes });
+    let _ = std::fs::write(path, data.to_string());
+}
+
+pub fn load_notes() -> Option<(String, String)> {
+    let text = std::fs::read_to_string(notes_path()).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let version = value.get("version")?.as_str()?.to_string();
+    let notes = value.get("notes")?.as_str()?.to_string();
+    Some((version, notes))
+}
+
+pub fn clear_notes() {
+    let _ = std::fs::remove_file(notes_path());
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
