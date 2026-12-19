@@ -5,6 +5,8 @@ use crate::config::Config;
 use crate::core::{self, Ping, PlayerEvent, ProcInfo};
 use crate::dialog::{self, FileFilter};
 use crate::icons;
+use crate::mods::{self, ModScan};
+use crate::monitoring;
 use crate::themes::{self, Palette};
 use crate::update::{self, UpdateInfo};
 use chrono::Local;
@@ -127,6 +129,7 @@ enum InputTarget {
     None,
     Console,
     Search,
+    ModSearch,
     Field(String),
 }
 
@@ -144,6 +147,8 @@ enum Msg {
     UpdateAvailable(Option<UpdateInfo>),
     /// Update check failed (no connection, missing gh/curl, bad response).
     UpdateCheckFailed(String),
+    /// New CPU / memory / TPS sample from the worker.
+    Sample(monitoring::Sample),
     /// Self-update finished.
     UpdateDone(Result<String, String>),
 }
@@ -729,6 +734,8 @@ pub struct App {
     dropdown_option_rects: Vec<(String, Rect)>,
     input: InputTarget,
     edit_buffer: String,
+    /// Byte cursor of the active input; `None` means "at the end".
+    input_cursor: Option<usize>,
     log_pattern: String,
     log_level: usize,
     log_follow: bool,
@@ -763,6 +770,27 @@ pub struct App {
     saved_notes: Option<(String, String)>,
     /// Version to toast after restarting into the updated binary.
     restart: Option<String>,
+    /// Cached mods/ scan (metadata parsing is too slow per frame).
+    mod_scan: ModScan,
+    /// Modpack manifest found in the server folder, if any.
+    modpack: Option<mods::Modpack>,
+    /// Last selected mod file, so the pinned ACTIONS chips still apply after
+    /// the cursor moved onto the chip row itself.
+    selected_mod_file: Option<String>,
+    /// Mods marked with Ctrl/Shift+click or Space, for bulk actions.
+    mod_marks: std::collections::BTreeSet<String>,
+    /// Row a Shift+click range starts from.
+    mod_anchor: Option<usize>,
+    /// Live search query over mods (name, id, version, file name).
+    mod_search: String,
+    /// Incremental filter keeping the matching mod indexes.
+    mod_filter: mods::ModFilter,
+    /// Clickable search chip pinned above the mods list.
+    mod_search_rect: Option<Rect>,
+    /// Recent CPU / memory / TPS samples (2 s cadence, capped).
+    perf_history: VecDeque<monitoring::Sample>,
+    /// Player joins/leaves accumulated beyond the 12-line log tail.
+    player_history: VecDeque<PlayerEvent>,
     /// Set while a start request is in flight, before the server process
     /// appears in the process scan. Cleared once online, stopped, or timed out.
     starting_since: Option<Instant>,
@@ -858,6 +886,7 @@ impl App {
             dropdown_option_rects: Vec::new(),
             input: InputTarget::None,
             edit_buffer: String::new(),
+            input_cursor: None,
             log_pattern: String::new(),
             log_level: 0,
             log_follow: true,
@@ -882,6 +911,16 @@ impl App {
             notes_max: 0,
             saved_notes: update::load_notes(),
             restart: None,
+            mod_scan: ModScan::default(),
+            modpack: None,
+            selected_mod_file: None,
+            mod_marks: std::collections::BTreeSet::new(),
+            mod_anchor: None,
+            mod_search: String::new(),
+            mod_filter: mods::ModFilter::default(),
+            mod_search_rect: None,
+            perf_history: VecDeque::new(),
+            player_history: VecDeque::new(),
             starting_since: None,
             icon_preview: None,
             icon_preview_rects: Vec::new(),
@@ -938,9 +977,13 @@ impl App {
             let props = core::read_properties(&self.cfg()).into_iter().collect();
             self.props = props;
         }
+        if view == View::Mods {
+            self.refresh_mods();
+        }
         if view == View::Console {
             // Opening the console puts you straight at the prompt.
             self.input = InputTarget::Console;
+            self.input_cursor = None;
             if self.console_lines.is_empty() {
                 let cfg = self.cfg().clone();
                 self.console_lines = core::tail_lines(&core::latest_log(&cfg), 200).into();
@@ -1003,13 +1046,13 @@ impl App {
                         "update_apply",
                     ));
                 }
-                let activity = if self.snapshot.events.is_empty() {
+                let recent: Vec<PlayerEvent> =
+                    self.player_history.iter().rev().take(12).cloned().collect();
+                let activity = if recent.is_empty() {
                     vec![Row::plain("activity", "no player events yet")]
                 } else {
-                    self.snapshot
-                        .events
+                    recent
                         .iter()
-                        .take(12)
                         .map(|e| Row::plain(e.time.clone(), format!("{} {}", e.player, e.action)))
                         .collect()
                 };
@@ -1017,6 +1060,10 @@ impl App {
                     Section {
                         title: "ACTIONS",
                         rows: actions,
+                    },
+                    Section {
+                        title: "MONITORING",
+                        rows: self.monitoring_rows(),
                     },
                     Section {
                         title: "ACTIVITY",
@@ -1051,13 +1098,13 @@ impl App {
                         .map(|n| Row::plain(n.clone(), "online"))
                         .collect()
                 };
-                let activity: Vec<Row> = if self.snapshot.events.is_empty() {
+                let recent: Vec<PlayerEvent> =
+                    self.player_history.iter().rev().take(20).cloned().collect();
+                let activity: Vec<Row> = if recent.is_empty() {
                     vec![Row::plain("", "no player events yet")]
                 } else {
-                    self.snapshot
-                        .events
+                    recent
                         .iter()
-                        .take(12)
                         .map(|e| Row::plain(e.time.clone(), format!("{} {}", e.player, e.action)))
                         .collect()
                 };
@@ -1188,32 +1235,151 @@ impl App {
                 out
             }
             View::Mods => {
-                let cfg = self.cfg();
-                let mut names: Vec<String> = std::fs::read_dir(cfg.sp(&["mods"]))
-                    .map(|d| {
-                        d.flatten()
-                            .filter_map(|e| {
-                                e.path()
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                            })
-                            .filter(|n| n.ends_with(".jar"))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                names.sort();
-                let rows: Vec<Row> = if names.is_empty() {
-                    vec![Row::plain("", "no mods found in mods/")]
-                } else {
-                    names
-                        .into_iter()
-                        .map(|n| Row::plain(n.clone(), crate::app::mod_version(&n)))
-                        .collect()
+                let mut sections = Vec::new();
+                let value = |m: &mods::ModInfo| -> String {
+                    let mut bits = Vec::new();
+                    if self.mod_marks.contains(&m.file) {
+                        bits.push("● mods".to_string());
+                    }
+                    bits.push(m.version.clone());
+                    if !m.enabled {
+                        bits.push("disabled".into());
+                    }
+                    if !m.duplicates.is_empty() {
+                        bits.push(format!("dup x{}", m.duplicates.len() + 1));
+                    }
+                    bits.join(" · ")
                 };
-                vec![Section {
-                    title: "INSTALLED MODS",
-                    rows,
-                }]
+                let mod_row = |m: &mods::ModInfo| {
+                    Row::action(m.name.clone(), value(m), &format!("mod_select:{}", m.file))
+                };
+                let visible: Vec<&mods::ModInfo> = self
+                    .mod_filter
+                    .indices()
+                    .iter()
+                    .filter_map(|&i| self.mod_scan.mods.get(i))
+                    .collect();
+                if self.mod_scan.mods.is_empty() {
+                    sections.push(Section {
+                        title: "MODS",
+                        rows: vec![Row::plain(
+                            "",
+                            self.mod_scan
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "no mods found in mods/".into()),
+                        )],
+                    });
+                } else if visible.is_empty() {
+                    sections.push(Section {
+                        title: "SEARCH",
+                        rows: vec![Row::plain(
+                            "",
+                            format!("no mods match '{}'", self.mod_search.trim()),
+                        )],
+                    });
+                } else {
+                    // The scan lists enabled mods first, so the flat row index
+                    // still maps onto the filtered list across both sections.
+                    let enabled: Vec<&mods::ModInfo> =
+                        visible.iter().copied().filter(|m| m.enabled).collect();
+                    let disabled: Vec<&mods::ModInfo> =
+                        visible.iter().copied().filter(|m| !m.enabled).collect();
+                    if !enabled.is_empty() {
+                        sections.push(Section {
+                            title: "ENABLED MODS",
+                            rows: enabled.iter().map(|m| mod_row(m)).collect(),
+                        });
+                    }
+                    if !disabled.is_empty() {
+                        sections.push(Section {
+                            title: "DISABLED MODS",
+                            rows: disabled.iter().map(|m| mod_row(m)).collect(),
+                        });
+                    }
+                }
+                let dupes = self.mod_scan.duplicate_groups();
+                if !dupes.is_empty() {
+                    sections.push(Section {
+                        title: "DUPLICATES",
+                        rows: dupes
+                            .into_iter()
+                            .map(|(id, files)| Row::plain(id, files.join(", ")))
+                            .collect(),
+                    });
+                }
+                if let Some(pack) = &self.modpack {
+                    let diff = mods::modpack_diff(&self.mod_scan, pack);
+                    let mut rows = vec![
+                        Row::plain(
+                            pack.name.clone(),
+                            if pack.version.is_empty() {
+                                pack.source.clone()
+                            } else {
+                                format!("v{} · {}", pack.version, pack.source)
+                            },
+                        ),
+                        Row::plain("missing", diff.missing.len().to_string()),
+                        Row::plain("extra", diff.extra.len().to_string()),
+                    ];
+                    for file in diff.missing.iter().take(20) {
+                        rows.push(Row::plain("", format!("  missing {}", file)));
+                    }
+                    for file in diff.extra.iter().take(20) {
+                        rows.push(Row::plain("", format!("  extra {}", file)));
+                    }
+                    sections.push(Section {
+                        title: "MODPACK",
+                        rows,
+                    });
+                }
+                // Chips name what they will act on, so a click is never a
+                // surprise; the remembered selection survives the click.
+                let marked = self.marked_mods();
+                let current = self
+                    .mod_filter
+                    .indices()
+                    .get(self.list_selected)
+                    .and_then(|&i| self.mod_scan.mods.get(i))
+                    .cloned()
+                    .or_else(|| {
+                        self.selected_mod_file
+                            .as_ref()
+                            .and_then(|f| self.mod_scan.mods.iter().find(|m| &m.file == f).cloned())
+                    });
+                let toggle = if !marked.is_empty() {
+                    if marked.iter().all(|m| m.enabled) {
+                        format!("disable {} mods", marked.len())
+                    } else {
+                        format!("enable {} mods", marked.len())
+                    }
+                } else {
+                    match &current {
+                        Some(m) if m.enabled => format!("disable {}", m.name),
+                        Some(m) => format!("enable {}", m.name),
+                        None => "enable/disable selected".to_string(),
+                    }
+                };
+                let delete = if marked.len() > 1 {
+                    format!("delete {} mods", marked.len())
+                } else {
+                    match &current {
+                        Some(m) => format!("delete {}", m.name),
+                        None => "delete selected".to_string(),
+                    }
+                };
+                let mut actions = vec![Row::action("toggle", toggle, "mod_toggle")];
+                if !marked.is_empty() {
+                    actions.push(Row::action("clear", "clear selected", "mod_unmark"));
+                }
+                actions.push(Row::action("rescan", "rescan mods/", "mod_rescan"));
+                // Destructive action always sits last.
+                actions.push(Row::action("delete", delete, "mod_delete"));
+                sections.push(Section {
+                    title: "ACTIONS",
+                    rows: actions,
+                });
+                sections
             }
             View::Props => {
                 // Group by category, ordered by importance (see CATEGORY_ORDER).
@@ -1234,7 +1400,7 @@ impl App {
                     let editing = matches!(&self.input,
                         InputTarget::Field(field) if field == &format!("prop:{}", key));
                     let shown = if editing {
-                        format!("{}█", self.edit_buffer)
+                        cursor_text(&self.edit_buffer, self.input_cursor)
                     } else if key.contains("secret") || key.contains("password") {
                         "••••••".into()
                     } else {
@@ -1292,7 +1458,44 @@ impl App {
                 ]
             }
             View::Settings => {
+                let profile_rows = {
+                    let (active, names): (String, Vec<String>) = {
+                        let cfg = self.cfg();
+                        (cfg.profile_name(), cfg.profiles.keys().cloned().collect())
+                    };
+                    let mut rows: Vec<Row> = names
+                        .iter()
+                        .map(|n| {
+                            Row::action(
+                                "profile",
+                                if *n == active {
+                                    format!("{}  (active)", n)
+                                } else {
+                                    n.clone()
+                                },
+                                &format!("profile:{}", n),
+                            )
+                        })
+                        .collect();
+                    rows.push(Row::action(
+                        "new",
+                        "duplicate current server",
+                        "profile_new",
+                    ));
+                    if names.len() > 1 {
+                        rows.push(Row::action(
+                            "delete",
+                            format!("profile {}", active),
+                            "profile_delete",
+                        ));
+                    }
+                    rows
+                };
                 let mut sections = vec![
+                    Section {
+                        title: "PROFILES",
+                        rows: profile_rows,
+                    },
                     Section {
                         title: "SERVER",
                         rows: vec![
@@ -1368,6 +1571,8 @@ impl App {
                         )
                     } else if self.update_error.is_some() {
                         Row::action("check", "check for updates  (retry)", "update_check")
+                    } else if update::is_dev_build() {
+                        Row::action("check", "check for updates  (dev build)", "update_check")
                     } else {
                         Row::action(
                             "check",
@@ -1398,7 +1603,7 @@ impl App {
                                 .map(|k| k == field)
                                 .unwrap_or(false);
                             if matches_field {
-                                row.value = format!("{}█", self.edit_buffer);
+                                row.value = cursor_text(&self.edit_buffer, self.input_cursor);
                             }
                         }
                     }
@@ -1553,6 +1758,7 @@ impl App {
             }
             Some("console_input") => {
                 self.input = InputTarget::Console;
+                self.input_cursor = None;
                 self.dirty = true;
             }
             Some("server_icon") => self.open_icon_preview(),
@@ -1783,6 +1989,19 @@ impl App {
             "update_check" => self.check_updates(true),
             "update_apply" => self.request_update(),
             "update_notes" => self.open_saved_notes(),
+            "profile_new" => self.new_profile(),
+            "profile_delete" => self.request_delete_profile(),
+            "mod_toggle" => self.toggle_selected_mod(),
+            "mod_delete" => self.request_delete_mod(),
+            "mod_search" => {
+                self.input = InputTarget::ModSearch;
+                self.edit_buffer = self.mod_search.clone();
+                self.dirty = true;
+            }
+            "mod_rescan" => {
+                self.refresh_mods();
+                self.notify("mods rescanned");
+            }
             "console" => self.goto(View::Console),
             "scan" => self.refresh_agents(),
             "autodetect" => {
@@ -1874,6 +2093,18 @@ impl App {
                     format!("Delete all but the newest {} backups?", keep),
                     "prune".into(),
                 ));
+            }
+            "mod_unmark" => {
+                self.mod_marks.clear();
+                self.dirty = true;
+            }
+            _ if id.starts_with("mod_select:") => {
+                let file = id.trim_start_matches("mod_select:").to_string();
+                self.mod_anchor = self.mod_scan.mods.iter().position(|m| m.file == file);
+                self.selected_mod_file = Some(file);
+            }
+            _ if id.starts_with("profile:") => {
+                self.switch_profile(id.trim_start_matches("profile:"))
             }
             _ => {}
         }
@@ -2022,7 +2253,45 @@ impl App {
             self.dirty = true;
             return;
         }
-        if action == "force_stop" {
+        if action == "mod_delete_marked" {
+            let files: Vec<String> = self.marked_mods().iter().map(|m| m.file.clone()).collect();
+            let mut errors = Vec::new();
+            for file in &files {
+                if let Err(e) = mods::delete(&self.cfg(), file) {
+                    errors.push(e);
+                }
+            }
+            self.mod_marks.clear();
+            self.selected_mod_file = None;
+            self.refresh_mods();
+            self.notify(if errors.is_empty() {
+                format!("deleted {} mod(s)", files.len())
+            } else {
+                format!("error: {}", errors.join("; "))
+            });
+        } else if let Some(file) = action.strip_prefix("mod_delete:") {
+            let result = mods::delete(&self.cfg(), file);
+            match result {
+                Ok(()) => {
+                    if self.selected_mod_file.as_deref() == Some(file) {
+                        self.selected_mod_file = None;
+                    }
+                    self.refresh_mods();
+                    self.notify(format!("deleted {}", file));
+                }
+                Err(e) => self.notify(format!("error: {}", e)),
+            }
+        } else if let Some(name) = action.strip_prefix("profile_delete:") {
+            let removed = {
+                let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+                cfg.remove_profile(name)
+            };
+            if removed {
+                self.after_profile_switch();
+                let _ = self.cfg().save();
+                self.notify(format!("deleted profile {}", name));
+            }
+        } else if action == "force_stop" {
             self.spawn_work(|cfg| core::stop_server(cfg, true));
         } else if action == "prune" {
             let keep = self.cfg().backup_keep;
@@ -2108,6 +2377,7 @@ impl App {
         });
         self.console_lines.push_back(format!("> {}", cmd));
         self.console_input.clear();
+        self.input_cursor = None;
         // Keep the prompt focused so several commands can be sent in a row.
         self.input = InputTarget::Console;
         self.list_scroll = 0;
@@ -2116,7 +2386,12 @@ impl App {
 
     // ---------- events ----------
 
+    #[cfg(test)]
     fn click_at(&mut self, pos: Position) {
+        self.click_at_with(pos, KeyModifiers::NONE);
+    }
+
+    fn click_at_with(&mut self, pos: Position, modifiers: KeyModifiers) {
         if !self.confirm_rects.is_empty() {
             if let Some((which, _)) = closest(&self.confirm_rects, pos) {
                 let yes = *which == "yes";
@@ -2131,6 +2406,14 @@ impl App {
                     _ => self.close_notes(),
                 }
             }
+            return;
+        }
+        // The pinned search chip sits outside the row list.
+        if self.view == View::Mods
+            && let Some(rect) = self.mod_search_rect
+            && rect.contains(pos)
+        {
+            self.action("mod_search");
             return;
         }
         if self.icon_preview.is_some() {
@@ -2170,15 +2453,27 @@ impl App {
             return;
         }
         if let Some((index, _)) = closest(&self.row_rects, pos) {
+            let index = *index;
+            // Ctrl/Shift+click marks mods for bulk enable/disable instead of
+            // activating the row.
+            if self.view == View::Mods
+                && index < self.mod_scan.mods.len()
+                && (modifiers.contains(KeyModifiers::SHIFT)
+                    || modifiers.contains(KeyModifiers::CONTROL))
+            {
+                self.mark_mod(index, modifiers.contains(KeyModifiers::SHIFT));
+                return;
+            }
             // Any click on a row selects and activates it (dropdown rows open
             // their value menu, action rows run, plain rows do nothing).
             self.follow_selection = true;
-            self.list_selected = *index;
+            self.list_selected = index;
             self.activate();
             return;
         }
         if self.view == View::Console {
             self.input = InputTarget::Console;
+            self.input_cursor = None;
             self.dirty = true;
         }
     }
@@ -2247,15 +2542,23 @@ impl App {
                 KeyCode::Esc => {
                     self.input = InputTarget::None;
                     self.edit_buffer.clear();
+                    self.input_cursor = None;
                     self.dirty = true;
                 }
                 KeyCode::Enter => {
                     let target = self.input.clone();
+                    self.input_cursor = None;
                     match target {
                         InputTarget::Console => self.send_console(),
                         InputTarget::Search => {
                             self.log_pattern = self.edit_buffer.clone();
                             self.input = InputTarget::None;
+                            self.dirty = true;
+                        }
+                        InputTarget::ModSearch => {
+                            self.mod_search = self.edit_buffer.clone();
+                            self.input = InputTarget::None;
+                            self.edit_buffer.clear();
                             self.dirty = true;
                         }
                         InputTarget::Field(field) => {
@@ -2265,28 +2568,22 @@ impl App {
                         InputTarget::None => {}
                     }
                 }
-                KeyCode::Backspace => {
-                    if self.input == InputTarget::Console {
-                        self.console_input.pop();
-                    } else {
-                        self.edit_buffer.pop();
-                    }
-                    self.dirty = true;
-                }
-                KeyCode::Char(c) => {
-                    if self.input == InputTarget::Console {
-                        self.console_input.push(c);
-                    } else {
-                        self.edit_buffer.push(c);
-                    }
-                    self.dirty = true;
-                }
                 KeyCode::Tab if self.input == InputTarget::Console => self.complete_command(),
                 KeyCode::End if self.input == InputTarget::Console => {
                     self.list_scroll = 0;
+                    self.edit_input(&key);
                     self.dirty = true;
                 }
-                _ => {}
+                _ => {
+                    if self.edit_input(&key) {
+                        if self.input == InputTarget::ModSearch {
+                            self.mod_search = self.edit_buffer.clone();
+                            self.mod_filter
+                                .update(&self.mod_search, &self.mod_scan.mods);
+                        }
+                        self.dirty = true;
+                    }
+                }
             }
             return;
         }
@@ -2302,6 +2599,12 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        // Esc drops the mod marks before anything else in the Mods view.
+        if key.code == KeyCode::Esc && self.view == View::Mods && !self.mod_marks.is_empty() {
+            self.mod_marks.clear();
+            self.dirty = true;
             return;
         }
         match key.code {
@@ -2338,6 +2641,13 @@ impl App {
             KeyCode::Char('c') if self.view == View::Backups => self.action("backup_new"),
             KeyCode::Char('r') if self.view == View::Agents => self.action("scan"),
             KeyCode::Char('r') if self.view == View::Doctor => self.action("doctor_rerun"),
+            KeyCode::Char('r') if self.view == View::Mods => self.action("mod_rescan"),
+            KeyCode::Char('e') if self.view == View::Mods => self.action("mod_toggle"),
+            KeyCode::Char('d') if self.view == View::Mods => self.action("mod_delete"),
+            KeyCode::Char(' ') if self.view == View::Mods => {
+                self.mark_mod(self.list_selected, false)
+            }
+            KeyCode::Char('/') if self.view == View::Mods => self.action("mod_search"),
             _ => {}
         }
     }
@@ -2389,6 +2699,224 @@ impl App {
         self.dirty = true;
     }
 
+    // ---------- server profiles ----------
+
+    /// Re-read everything that depends on the server folder after a switch.
+    fn after_profile_switch(&mut self) {
+        let (props, doctor, backup_list) = {
+            let cfg = self.cfg();
+            (
+                core::read_properties(&cfg).into_iter().collect(),
+                compute_doctor(&cfg),
+                backups::list_backups(&cfg),
+            )
+        };
+        self.props = props;
+        self.doctor = doctor;
+        self.snapshot.backups = Arc::new(backup_list);
+        self.snapshot.procs.clear();
+        self.snapshot.ping = Ping::default();
+        self.snapshot.events.clear();
+        self.snapshot.mod_count = 0;
+        self.console_lines.clear();
+        self.log_lines.clear();
+        self.list_selected = 0;
+        self.list_scroll = 0;
+        self.starting_since = None;
+        self.refresh_mods();
+        self.dirty = true;
+    }
+
+    /// Re-read mods/ (jar metadata) and the modpack manifest.
+    fn refresh_mods(&mut self) {
+        let (scan, pack) = {
+            let cfg = self.cfg();
+            (mods::scan(&cfg), mods::modpack(&cfg))
+        };
+        self.mod_scan = scan;
+        self.modpack = pack;
+        self.mod_marks
+            .retain(|f| self.mod_scan.mods.iter().any(|m| &m.file == f));
+        self.mod_filter = mods::ModFilter::default();
+        self.mod_filter
+            .update(&self.mod_search, &self.mod_scan.mods);
+    }
+
+    /// Mods marked for bulk actions, in list order.
+    fn marked_mods(&self) -> Vec<mods::ModInfo> {
+        self.mod_scan
+            .mods
+            .iter()
+            .filter(|m| self.mod_marks.contains(&m.file))
+            .cloned()
+            .collect()
+    }
+
+    /// Ctrl+click toggles a mark; Shift+click marks the range from the anchor.
+    fn mark_mod(&mut self, row: usize, range: bool) {
+        // Rows are filtered: map them back onto the full mod list.
+        let visible: Vec<usize> = self.mod_filter.indices().to_vec();
+        let Some(&index) = visible.get(row) else {
+            return;
+        };
+        let file = self.mod_scan.mods[index].file.clone();
+        if range {
+            if let Some(anchor) = self.mod_anchor {
+                let (lo, hi) = if anchor <= row {
+                    (anchor, row)
+                } else {
+                    (row, anchor)
+                };
+                for &i in &visible[lo..=hi] {
+                    self.mod_marks.insert(self.mod_scan.mods[i].file.clone());
+                }
+            } else {
+                self.mod_marks.insert(file);
+            }
+        } else if self.mod_marks.contains(&file) {
+            self.mod_marks.remove(&file);
+        } else {
+            self.mod_marks.insert(file);
+        }
+        self.mod_anchor = Some(row);
+        self.list_selected = row;
+        self.selected_mod_file = self.mod_scan.mods.get(index).map(|m| m.file.clone());
+        self.follow_selection = true;
+        self.dirty = true;
+    }
+
+    /// Mod the ACTIONS chips operate on: the row under the cursor when it is
+    /// a mod, otherwise the last mod the user selected.
+    fn selected_mod(&self) -> Option<mods::ModInfo> {
+        if self.view != View::Mods {
+            return None;
+        }
+        self.mod_filter
+            .indices()
+            .get(self.list_selected)
+            .and_then(|&i| self.mod_scan.mods.get(i))
+            .cloned()
+            .or_else(|| {
+                self.selected_mod_file
+                    .as_ref()
+                    .and_then(|f| self.mod_scan.mods.iter().find(|m| &m.file == f).cloned())
+            })
+    }
+
+    fn toggle_selected_mod(&mut self) {
+        // Marked mods win over the cursor; each one flips individually.
+        let targets = {
+            let marked = self.marked_mods();
+            if marked.is_empty() {
+                self.selected_mod().into_iter().collect()
+            } else {
+                marked
+            }
+        };
+        if targets.is_empty() {
+            self.notify("select a mod first");
+            return;
+        }
+        let mut errors = Vec::new();
+        let mut renamed = Vec::new();
+        for m in &targets {
+            match mods::set_enabled(&self.cfg(), &m.file, !m.enabled) {
+                Ok(new_name) => renamed.push(new_name),
+                Err(e) => errors.push(e),
+            }
+        }
+        self.mod_marks.clear();
+        self.refresh_mods();
+        if let Some(first) = renamed.first() {
+            self.selected_mod_file = Some(first.clone());
+            if let Some(row) = self
+                .mod_filter
+                .indices()
+                .iter()
+                .position(|&i| &self.mod_scan.mods[i].file == first)
+            {
+                self.list_selected = row;
+            }
+        }
+        let verb = if targets.iter().all(|m| m.enabled) {
+            "disabled"
+        } else if targets.iter().all(|m| !m.enabled) {
+            "enabled"
+        } else {
+            "toggled"
+        };
+        self.notify(if errors.is_empty() {
+            format!("{} {} mod(s)", verb, targets.len())
+        } else {
+            format!("error: {}", errors.join("; "))
+        });
+    }
+
+    fn request_delete_mod(&mut self) {
+        let marked = self.marked_mods();
+        if marked.len() > 1 {
+            self.confirm = Some((
+                format!("Delete {} marked mods?", marked.len()),
+                "mod_delete_marked".into(),
+            ));
+        } else if let Some(m) = self.selected_mod() {
+            self.confirm = Some((
+                format!("Delete {} ({})?", m.name, m.version),
+                format!("mod_delete:{}", m.file),
+            ));
+        } else {
+            self.notify("select a mod first");
+            return;
+        }
+        self.dirty = true;
+    }
+
+    fn switch_profile(&mut self, name: &str) {
+        let switched = {
+            let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+            cfg.switch_profile(name)
+        };
+        if switched {
+            self.after_profile_switch();
+            let _ = self.cfg().save();
+            self.notify(format!("profile  {}", name));
+        } else {
+            self.notify(format!("no profile {}", name));
+        }
+    }
+
+    fn new_profile(&mut self) {
+        let base = {
+            let cfg = self.cfg();
+            Path::new(&cfg.server_dir)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "server".into())
+        };
+        let name = {
+            let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+            let name = cfg.add_profile(&base);
+            let _ = cfg.save();
+            name
+        };
+        self.after_profile_switch();
+        self.notify(format!("profile {} added - set its server folder", name));
+    }
+
+    fn request_delete_profile(&mut self) {
+        let name = self.cfg().profile_name();
+        if self.cfg().profiles.len() < 2 {
+            self.notify("cannot delete the only profile");
+            return;
+        }
+        self.confirm = Some((
+            format!("Delete profile {}? Its settings are removed.", name),
+            format!("profile_delete:{}", name),
+        ));
+        self.dirty = true;
+    }
+
     /// Ask GitHub for the latest release in the background.
     fn check_updates(&mut self, manual: bool) {
         if self.update_checking {
@@ -2420,7 +2948,11 @@ impl App {
     /// Ask before replacing the binary.
     fn request_update(&mut self) {
         if let Some(info) = self.update.clone() {
-            self.open_notes(info.version, info.notes, true);
+            let can_update = !update::is_dev_build();
+            if !can_update {
+                self.notify("dev build - installing updates is disabled");
+            }
+            self.open_notes(info.version, info.notes, can_update);
         }
     }
 
@@ -2506,7 +3038,212 @@ impl App {
             ),
         };
         self.console_input = format!("{}{}{}", base, if slash { "/" } else { "" }, first);
+        self.input_cursor = None;
         self.dirty = true;
+    }
+
+    /// Readline-style editing shared by every text input (console, search,
+    /// settings fields). Returns false for keys it does not handle.
+    fn edit_input(&mut self, key: &KeyEvent) -> bool {
+        let console = self.input == InputTarget::Console;
+        let mut text = if console {
+            std::mem::take(&mut self.console_input)
+        } else {
+            std::mem::take(&mut self.edit_buffer)
+        };
+        let mut cursor = self.input_cursor.unwrap_or(text.len()).min(text.len());
+        // AltGr arrives as Ctrl+Alt: keep it as text so € and friends work.
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !alt;
+        let handled = match key.code {
+            KeyCode::Backspace if ctrl || alt => {
+                let start = word_start(&text, cursor);
+                text.replace_range(start..cursor, "");
+                cursor = start;
+                true
+            }
+            KeyCode::Backspace => {
+                if let Some(prev) = prev_boundary(&text, cursor) {
+                    text.remove(prev);
+                    cursor = prev;
+                }
+                true
+            }
+            KeyCode::Delete if ctrl || alt => {
+                let end = word_end(&text, cursor);
+                text.replace_range(cursor..end, "");
+                true
+            }
+            KeyCode::Delete => {
+                if cursor < text.len() {
+                    text.remove(cursor);
+                }
+                true
+            }
+            KeyCode::Left if ctrl || alt => {
+                cursor = word_start(&text, cursor);
+                true
+            }
+            KeyCode::Left => {
+                if let Some(prev) = prev_boundary(&text, cursor) {
+                    cursor = prev;
+                }
+                true
+            }
+            KeyCode::Right if ctrl || alt => {
+                cursor = word_end(&text, cursor);
+                true
+            }
+            KeyCode::Right => {
+                if let Some(next) = next_boundary(&text, cursor) {
+                    cursor = next;
+                }
+                true
+            }
+            KeyCode::Home => {
+                cursor = 0;
+                true
+            }
+            KeyCode::End => {
+                cursor = text.len();
+                true
+            }
+            KeyCode::Char('a') if ctrl => {
+                cursor = 0;
+                true
+            }
+            KeyCode::Char('e') if ctrl => {
+                cursor = text.len();
+                true
+            }
+            KeyCode::Char('b') if ctrl => {
+                if let Some(prev) = prev_boundary(&text, cursor) {
+                    cursor = prev;
+                }
+                true
+            }
+            KeyCode::Char('f') if ctrl => {
+                if let Some(next) = next_boundary(&text, cursor) {
+                    cursor = next;
+                }
+                true
+            }
+            KeyCode::Char('d') if ctrl => {
+                if cursor < text.len() {
+                    text.remove(cursor);
+                }
+                true
+            }
+            KeyCode::Char('d') if alt => {
+                let end = word_end(&text, cursor);
+                text.replace_range(cursor..end, "");
+                true
+            }
+            KeyCode::Char('u') if ctrl => {
+                text.drain(..cursor);
+                cursor = 0;
+                true
+            }
+            KeyCode::Char('k') if ctrl => {
+                text.truncate(cursor);
+                true
+            }
+            // Many terminals send Ctrl+Backspace as Ctrl+W or Ctrl+H.
+            KeyCode::Char('w') | KeyCode::Char('h') if ctrl => {
+                let start = word_start(&text, cursor);
+                text.replace_range(start..cursor, "");
+                cursor = start;
+                true
+            }
+            KeyCode::Char(c) if !ctrl || alt => {
+                text.insert(cursor, c);
+                cursor += c.len_utf8();
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            self.input_cursor = Some(cursor);
+        }
+        if console {
+            self.console_input = text;
+        } else {
+            self.edit_buffer = text;
+        }
+        handled
+    }
+
+    /// Extend the player history from a snapshot (newest first), skipping
+    /// the events the previous snapshot already delivered.
+    fn remember_events(&mut self, events: &[PlayerEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let recent: Vec<(String, String, String)> = self
+            .player_history
+            .iter()
+            .rev()
+            .take(events.len())
+            .map(|e| (e.time.clone(), e.player.clone(), e.action.clone()))
+            .collect();
+        for e in events.iter().rev() {
+            if recent
+                .iter()
+                .any(|(t, p, a)| *t == e.time && *p == e.player && *a == e.action)
+            {
+                continue;
+            }
+            self.player_history.push_back(e.clone());
+        }
+        while self.player_history.len() > 200 {
+            self.player_history.pop_front();
+        }
+    }
+
+    /// CPU / memory / TPS rows with sparklines for the dashboard.
+    fn monitoring_rows(&self) -> Vec<Row> {
+        let samples: Vec<&monitoring::Sample> = self.perf_history.iter().collect();
+        // The process can use several cores at once; show machine-wide
+        // percent and keep the raw figure as "cores" next to it.
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1) as f32;
+        let cpu: Vec<f32> = samples.iter().map(|s| s.cpu / cores).collect();
+        let mem: Vec<f32> = samples.iter().map(|s| s.rss_kb as f32 / 1024.0).collect();
+        let tps: Vec<f32> = samples.iter().filter_map(|s| s.tps).collect();
+        let last = samples.last();
+        let raw_cpu = last.map(|s| s.cpu).unwrap_or(0.0);
+        let mut rows = vec![
+            Row::plain(
+                "cpu",
+                format!(
+                    "{:>3.0}%{}  {}",
+                    raw_cpu / cores,
+                    if raw_cpu >= 100.0 {
+                        format!(" ({:.1} cores)", raw_cpu / 100.0)
+                    } else {
+                        String::new()
+                    },
+                    monitoring::sparkline(&cpu, 24, 100.0)
+                ),
+            ),
+            Row::plain(
+                "memory",
+                format!(
+                    "{}  {}",
+                    backups::human_size(last.map(|s| s.rss_kb).unwrap_or(0) * 1024),
+                    monitoring::sparkline(&mem, 28, 0.0)
+                ),
+            ),
+        ];
+        // Servers without a /tps command simply have no TPS row.
+        if let Some(t) = last.and_then(|s| s.tps) {
+            rows.push(Row::plain(
+                "tps",
+                format!("{:>5.1}  {}", t, monitoring::sparkline(&tps, 28, 20.0)),
+            ));
+        }
+        rows
     }
 
     fn apply_log_lines(&mut self, lines: Vec<String>) {
@@ -2548,6 +3285,7 @@ impl App {
                     self.snapshot.backups = s.backups;
                     self.snapshot.procs = s.procs;
                     self.snapshot.ping = s.ping;
+                    self.remember_events(&s.events);
                     self.snapshot.events = s.events;
                     self.snapshot.mod_count = s.mod_count;
                     self.dirty = true;
@@ -2555,6 +3293,13 @@ impl App {
                 Msg::Agents(found, urls) => {
                     self.snapshot.agents = found;
                     self.snapshot.urls = urls;
+                    self.dirty = true;
+                }
+                Msg::Sample(sample) => {
+                    self.perf_history.push_back(sample);
+                    while self.perf_history.len() > 150 {
+                        self.perf_history.pop_front();
+                    }
                     self.dirty = true;
                 }
                 Msg::LogLines(lines) => self.apply_log_lines(lines),
@@ -2641,7 +3386,9 @@ impl App {
                         y: mouse.row,
                     };
                     match mouse.kind {
-                        MouseEventKind::Down(MouseButton::Left) => self.click_at(pos),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            self.click_at_with(pos, mouse.modifiers)
+                        }
                         MouseEventKind::Moved => {
                             let hovered = closest(&self.nav_rects, pos).map(|_| "nav".to_string());
                             if hovered != self.hover {
@@ -2696,19 +3443,6 @@ fn field_value(cfg: &Config, field: &str) -> String {
     }
 }
 
-fn mod_version(filename: &str) -> String {
-    let stem = filename.strip_suffix(".jar").unwrap_or(filename);
-    stem.split('-')
-        .rev()
-        .find(|p| {
-            p.chars()
-                .next()
-                .map(|c| c.is_ascii_digit())
-                .unwrap_or(false)
-        })
-        .unwrap_or("—")
-        .to_string()
-}
 fn compute_doctor(cfg: &Config) -> Vec<(String, bool, String)> {
     let props = core::read_properties(cfg);
     let eula = std::fs::read_to_string(cfg.sp(&["eula.txt"]))
@@ -2761,11 +3495,11 @@ fn compute_doctor(cfg: &Config) -> Vec<(String, bool, String)> {
 }
 
 fn worker_loop(cfg: Arc<RwLock<Config>>, tx: Sender<Msg>) {
-    let mut log_pos = {
+    let (mut log_path, mut log_pos) = {
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
-        std::fs::metadata(core::latest_log(&g))
-            .map(|m| m.len())
-            .unwrap_or(0)
+        let path = core::latest_log(&g);
+        let pos = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        (path, pos)
     };
     // Trigger both on the first pass; `Instant - Duration` can panic when the
     // monotonic clock is younger than the interval (early boot).
@@ -2785,15 +3519,62 @@ fn worker_loop(cfg: Arc<RwLock<Config>>, tx: Sender<Msg>) {
     let mut procs = Vec::new();
     let mut ping = Ping::default();
     let mut mod_count = 0usize;
+    let mut cpu_state: Option<(u64, Instant)> = None;
+    let mut cpu_pid: Option<u32> = None;
+    let mut tps: Option<f32> = None;
+    let mut tps_attempts = 0u8;
+    let mut last_tps = five_secs_ago();
     loop {
         let (events, log_file) = {
             let g = cfg.read().unwrap_or_else(|e| e.into_inner());
             (core::player_events(&g, 12), core::latest_log(&g))
         };
+        if log_file != log_path {
+            // Switched servers: follow the new log from its end.
+            log_path = log_file;
+            log_pos = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        }
         // /proc only changes when the server starts or stops; 2 s is plenty.
         if last_procs.elapsed() >= Duration::from_secs(2) {
             let g = cfg.read().unwrap_or_else(|e| e.into_inner());
             procs = core::find_server_processes(&g);
+            if let Some(first) = procs.first() {
+                // One CPU sample per process-scan window.
+                if cpu_pid != Some(first.pid) {
+                    cpu_pid = Some(first.pid);
+                    cpu_state = None;
+                }
+                if let Some((cpu, state)) = monitoring::cpu_percent(first.pid, cpu_state) {
+                    cpu_state = Some(state);
+                    let _ = tx.send(Msg::Sample(monitoring::Sample {
+                        cpu,
+                        rss_kb: first.rss_kb,
+                        tps,
+                    }));
+                }
+                // Ask the server for TPS, a few tries only so a server
+                // without the command is not spammed forever.
+                let interval = if tps.is_some() { 30 } else { 10 };
+                if (tps.is_some() || tps_attempts < 3)
+                    && last_tps.elapsed() >= Duration::from_secs(interval)
+                {
+                    if let Ok(out) = core::send_console(&g, "tps") {
+                        if let Some(parsed) = monitoring::parse_tps(&out) {
+                            tps = Some(parsed);
+                        } else if out.to_lowercase().contains("unknown") {
+                            // No /tps here: stop asking instead of retrying.
+                            tps_attempts = 3;
+                        }
+                    }
+                    tps_attempts = tps_attempts.saturating_add(1);
+                    last_tps = Instant::now();
+                }
+            } else {
+                cpu_pid = None;
+                cpu_state = None;
+                tps = None;
+                tps_attempts = 0;
+            }
             last_procs = Instant::now();
             if procs.is_empty() {
                 ping = Ping::default();
@@ -2829,8 +3610,14 @@ fn worker_loop(cfg: Arc<RwLock<Config>>, tx: Sender<Msg>) {
             ));
             last_backups = Instant::now();
         }
-        let (lines, pos) = core::read_from(&log_file, log_pos);
+        let (lines, pos) = core::read_from(&log_path, log_pos);
         log_pos = pos;
+        // The /tps reply also lands in the log when it was sent via tmux.
+        for line in &lines {
+            if let Some(parsed) = monitoring::parse_tps(line) {
+                tps = Some(parsed);
+            }
+        }
         if !lines.is_empty() {
             let _ = tx.send(Msg::LogLines(lines));
         }
@@ -2902,6 +3689,78 @@ fn style(c: Color) -> Style {
 }
 fn bold(c: Color) -> Style {
     Style::new().fg(c).add_modifier(Modifier::BOLD)
+}
+
+fn prev_boundary(text: &str, cursor: usize) -> Option<usize> {
+    text[..cursor].char_indices().last().map(|(i, _)| i)
+}
+
+fn next_boundary(text: &str, cursor: usize) -> Option<usize> {
+    text[cursor..].chars().next().map(|c| cursor + c.len_utf8())
+}
+
+/// Start of the word before `cursor` (skips whitespace first).
+fn word_start(text: &str, cursor: usize) -> usize {
+    let mut i = cursor;
+    while let Some((p, c)) = text[..i].char_indices().last() {
+        if !c.is_whitespace() {
+            break;
+        }
+        i = p;
+    }
+    while let Some((p, c)) = text[..i].char_indices().last() {
+        if c.is_whitespace() {
+            break;
+        }
+        i = p;
+    }
+    i
+}
+
+/// End of the word after `cursor` (skips trailing whitespace).
+fn word_end(text: &str, cursor: usize) -> usize {
+    let mut i = cursor;
+    while let Some(c) = text[i..].chars().next() {
+        if c.is_whitespace() {
+            break;
+        }
+        i += c.len_utf8();
+    }
+    while let Some(c) = text[i..].chars().next() {
+        if !c.is_whitespace() {
+            break;
+        }
+        i += c.len_utf8();
+    }
+    i
+}
+
+/// Text with a block cursor at `cursor` (at the end when unset).
+fn cursor_text(text: &str, cursor: Option<usize>) -> String {
+    match cursor {
+        Some(i) if i < text.len() && text.is_char_boundary(i) => {
+            format!("{}█{}", &text[..i], &text[i..])
+        }
+        _ => format!("{}█", text),
+    }
+}
+
+/// Cursor-aware crop for one-line chips: keeps the cursor cell in view.
+fn cursor_chip(text: &str, cursor: Option<usize>, max: usize) -> String {
+    let cursor = cursor.unwrap_or(text.len()).min(text.len());
+    let before_count = text[..cursor].chars().count();
+    let total = text.chars().count();
+    let room = max.saturating_sub(1);
+    let start = before_count
+        .saturating_sub(room / 2)
+        .min(total.saturating_sub(room));
+    let window: String = text.chars().skip(start).take(room).collect();
+    let at = before_count
+        .saturating_sub(start)
+        .min(window.chars().count());
+    let before: String = window.chars().take(at).collect();
+    let after: String = window.chars().skip(at).collect();
+    format!("{}█{}", before, after)
 }
 
 fn render(f: &mut Frame, app: &mut App) {
@@ -3221,7 +4080,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect, c: &Colors) {
         }
         View::Doctor => " ↑↓: move · Enter/r: rerun checks · wheel: scroll · Ctrl+C: quit",
         View::Setup => " ↑↓: move · Enter: run action · a: autodetect · wheel: scroll",
-        View::Mods => " ↑↓: move · wheel: scroll · Ctrl+T: theme · Ctrl+C: quit",
+        View::Mods => " ↑↓: move · e: toggle · d: delete · r: rescan · Ctrl+C: quit",
         View::Logs => " ↑↓: controls · Enter: open · wheel: scroll/pause · Ctrl+C: quit",
         _ => " ↑↓: move · Enter: open/act · wheel: scroll · Ctrl+T: theme · Ctrl+C: quit",
     };
@@ -3308,8 +4167,16 @@ fn render_dashboard(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     let proc = app.snapshot.procs.first().cloned();
 
     let sections = app.sections();
-    let action_rows: Vec<Row> = sections.first().map(|s| s.rows.clone()).unwrap_or_default();
-    let activity_rows: Vec<Row> = sections.get(1).map(|s| s.rows.clone()).unwrap_or_default();
+    let by_title = |title: &str| -> Vec<Row> {
+        sections
+            .iter()
+            .find(|s| s.title == title)
+            .map(|s| s.rows.clone())
+            .unwrap_or_default()
+    };
+    let action_rows: Vec<Row> = by_title("ACTIONS");
+    let activity_rows: Vec<Row> = by_title("ACTIVITY");
+    let monitoring_rows: Vec<Row> = by_title("MONITORING");
     let total_rows = action_rows.len() + activity_rows.len();
     app.row_count = total_rows;
     if app.list_selected >= app.row_count {
@@ -3466,6 +4333,18 @@ fn render_dashboard(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
             format!(" {}", bits.join("  ·  ")),
             style(c.muted),
         ))));
+    }
+
+    // ---- monitoring (cpu / memory / tps with sparklines) ----
+    if online || !app.perf_history.is_empty() {
+        for chunk in monitoring_rows.chunks(if double_col { 2 } else { 1 }) {
+            let mut spans = cell(&chunk[0].label, chunk[0].value.clone());
+            if let Some(right) = chunk.get(1) {
+                spans.push(Span::styled("  ", style(c.muted)));
+                spans.extend(cell(&right.label, right.value.clone()));
+            }
+            lines.push(DashLine::Plain(Line::from(spans)));
+        }
     }
 
     lines.push(DashLine::Plain(Line::from("")));
@@ -3678,16 +4557,28 @@ fn render_console(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     );
     let focused = app.input == InputTarget::Console;
     let spans: Vec<Span> = if focused {
+        // Window the line around the cursor so it never scrolls out of view.
         let max_w = area.width.saturating_sub(5) as usize;
-        let mut text = app.console_input.clone();
-        if text.chars().count() > max_w {
-            let skip = text.chars().count() - max_w;
-            text = text.chars().skip(skip).collect();
-        }
+        let full = &app.console_input;
+        let cursor = app.input_cursor.unwrap_or(full.len()).min(full.len());
+        let cursor_chars = full[..cursor].chars().count();
+        let total = full.chars().count();
+        let start = if total > max_w {
+            (total - max_w).min(cursor_chars)
+        } else {
+            0
+        };
+        let window: String = full.chars().skip(start).take(max_w).collect();
+        let at = cursor_chars
+            .saturating_sub(start)
+            .min(window.chars().count());
+        let before: String = window.chars().take(at).collect();
+        let after: String = window.chars().skip(at).collect();
         vec![
             Span::styled(" › ", bold(c.accent)),
-            Span::styled(text, bold(c.foreground)),
+            Span::styled(before, bold(c.foreground)),
             Span::styled("█", bold(c.accent)),
+            Span::styled(after, bold(c.foreground)),
         ]
     } else if app.console_input.is_empty() {
         vec![
@@ -4221,7 +5112,10 @@ fn render_logs(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     spans.push(Span::styled(label, style(c.muted)));
     x = x.saturating_add(label.chars().count() as u16);
     let chip = if app.input == InputTarget::Search {
-        format!("[ {}█ ]", fit(app.edit_buffer.clone(), 18))
+        format!(
+            "[ {} ]",
+            cursor_chip(&app.edit_buffer, app.input_cursor, 18)
+        )
     } else if app.log_pattern.is_empty() {
         "[ none ]".to_string()
     } else {
@@ -4605,89 +5499,72 @@ fn render_backups(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
 /// Mods — pinned header with count and total size, then the installed jar list
 /// with extracted versions, or a calm empty state.
 fn render_mods(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
-    let sections = app.sections();
-    let rows: Vec<Row> = sections.first().map(|s| s.rows.clone()).unwrap_or_default();
-    let has_mods = rows.first().map(|r| !r.label.is_empty()).unwrap_or(false);
-    let count = if has_mods { rows.len() } else { 0 };
-    let mods_dir = app.cfg().sp(&["mods"]);
-    let total: u64 = rows
-        .iter()
-        .filter(|r| !r.label.is_empty())
-        .map(|r| {
-            std::fs::metadata(mods_dir.join(&r.label))
-                .map(|m| m.len())
-                .unwrap_or(0)
-        })
-        .sum();
+    let (total, enabled, size, pack, dupes) = {
+        let scan = &app.mod_scan;
+        (
+            scan.mods.len(),
+            scan.enabled(),
+            scan.mods.iter().map(|m| m.size).sum::<u64>(),
+            app.modpack.as_ref().map(|p| p.name.clone()),
+            scan.duplicate_groups().len(),
+        )
+    };
     let mut header = vec![
         Span::styled(" Mods", bold(c.accent)),
-        Span::styled(format!("   {} installed", count), bold(c.foreground)),
+        Span::styled(
+            format!("   {} enabled / {} installed", enabled, total),
+            bold(c.foreground),
+        ),
+        Span::styled(
+            format!("   ·   {}", backups::human_size(size)),
+            style(c.muted),
+        ),
     ];
-    if has_mods {
+    if let Some(pack) = pack {
+        header.push(Span::styled(format!("   ·   {}", pack), style(c.muted)));
+    }
+    if !app.mod_search.trim().is_empty() {
         header.push(Span::styled(
-            format!("   ·   {}", backups::human_size(total)),
+            format!(
+                "   ·   {} matching '{}'",
+                app.mod_filter.indices().len(),
+                app.mod_search.trim()
+            ),
             style(c.muted),
         ));
     }
-    let body = page_header(f, area, c, header, Some(("mods/ ".into(), bold(c.muted))));
-
-    let mut lines: Vec<(Option<usize>, Line<'static>)> =
-        vec![(None, Line::from(Span::styled(" installed", bold(c.accent))))];
-    if has_mods {
-        let version_w = rows
-            .iter()
-            .map(|r| r.value.chars().count())
-            .max()
-            .unwrap_or(0)
-            .clamp(4, 14);
-        let name_w = (area.width as usize).saturating_sub(version_w + 8);
-        for (i, row) in rows.iter().enumerate() {
-            let selected = i == app.list_selected;
-            let shown = fit(row.label.clone(), name_w);
-            let pad = name_w.saturating_sub(shown.chars().count()) + 1;
-            lines.push((
-                Some(i),
-                Line::from(vec![
-                    sel_bar(c, selected),
-                    Span::styled(
-                        shown,
-                        if selected {
-                            bold(c.foreground)
-                        } else {
-                            style(c.foreground)
-                        },
-                    ),
-                    Span::styled(" ".repeat(pad), style(c.muted)),
-                    Span::styled(
-                        fit(row.value.clone(), version_w),
-                        if selected {
-                            bold(c.accent)
-                        } else {
-                            style(c.muted)
-                        },
-                    ),
-                ]),
-            ));
-        }
-        app.row_count = rows.len();
+    let right = if dupes == 0 {
+        "mods/ ".to_string()
     } else {
-        let msg = rows
-            .first()
-            .map(|r| r.value.clone())
-            .unwrap_or_else(|| "no mods found in mods/".into());
-        lines.push((
-            Some(0),
-            Line::from(vec![
-                Span::styled("  ", style(c.muted)),
-                Span::styled(msg, style(c.muted).add_modifier(Modifier::ITALIC)),
-            ]),
-        ));
-        app.row_count = 1;
-    }
+        format!("{} duplicate(s) · mods/ ", dupes)
+    };
+    let body = page_header(f, area, c, header, Some((right, bold(c.muted))));
+    // Search chip pinned above the list, clickable like a row.
+    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(body);
+    let icon = app.icon("search");
+    let (text, active) = if app.input == InputTarget::ModSearch {
+        (
+            format!(
+                "[ {} {} ]",
+                icon,
+                cursor_chip(&app.edit_buffer, app.input_cursor, 18)
+            ),
+            true,
+        )
+    } else if app.mod_search.trim().is_empty() {
+        (format!("[ {} search mods ]", icon), false)
+    } else {
+        (format!("[ {} {} ]", icon, app.mod_search.trim()), false)
+    };
+    f.render_widget(Paragraph::new(text).style(chip_style(c, active)), parts[0]);
+    app.mod_search_rect = Some(parts[0]);
+    let sections = app.sections();
+    let (lines, index) = form_lines(&sections, app.list_selected, parts[1].width as usize, c);
+    app.row_count = index;
     if app.list_selected >= app.row_count {
         app.list_selected = app.row_count.saturating_sub(1);
     }
-    paint_lines(f, app, body, lines);
+    paint_lines(f, app, parts[1], lines);
 }
 
 /// Properties — pinned header, pinned advanced switch, then the grouped
@@ -5525,6 +6402,34 @@ mod tests {
     }
 
     #[test]
+    fn settings_lists_profiles_and_switch_clears_server_state() {
+        let mut app = App::new(Config::default());
+        {
+            let mut cfg = app.cfg.write().unwrap_or_else(|e| e.into_inner());
+            cfg.add_profile("second");
+            cfg.set("server_dir", "/tmp/mcctl-other-server".into());
+        }
+        app.console_lines.push_back("old output".into());
+        app.goto(View::Settings);
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("profile:second")
+                    && r.value.contains("(active)")),
+            "the active profile must be marked"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("profile:default"))
+        );
+        // Switching servers clears output tied to the old one.
+        app.after_profile_switch();
+        assert!(app.console_lines.is_empty());
+        assert!(app.log_lines.is_empty());
+        assert_eq!(app.list_selected, 0);
+    }
+
+    #[test]
     fn update_row_is_situational() {
         let mut app = App::new(Config::default());
         app.goto(View::Settings);
@@ -5691,6 +6596,7 @@ mod tests {
             }]),
             urls: Arc::new(vec![]),
         };
+        app.remember_events(&app.snapshot.events.clone());
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let online = dump(&terminal);
         println!("{}", online);
@@ -5863,6 +6769,7 @@ mod tests {
             ],
             ..Default::default()
         };
+        app.remember_events(&app.snapshot.events.clone());
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let online = dump(&terminal);
         println!("{}", online);
@@ -5963,6 +6870,7 @@ mod tests {
             ]),
             ..Default::default()
         };
+        app.remember_events(&app.snapshot.events.clone());
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let text = dump(&terminal);
         println!("{}", text);
@@ -6188,6 +7096,7 @@ mod tests {
             ]),
             ..Default::default()
         };
+        app.remember_events(&app.snapshot.events.clone());
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let text = dump(&terminal);
         println!("{}", text);
@@ -6217,6 +7126,313 @@ mod tests {
             .collect();
         assert_eq!(restore_rows.len(), 2);
         assert_eq!(restore_rows[0].payload.as_deref(), Some("20261217-210000"));
+    }
+
+    #[test]
+    fn mod_chip_targets_last_selected_mod() {
+        let dir = std::env::temp_dir().join(format!("mcctl-mod-action-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::write(dir.join("mods/foo-1.0.jar"), vec![0u8; 8]).unwrap();
+        let cfg = Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app = App::new(cfg);
+        app.goto(View::Mods);
+        // Selecting a mod row remembers it...
+        app.action("mod_select:foo-1.0.jar");
+        // ...even when the cursor later sits on the ACTIONS chip row.
+        app.list_selected = 999;
+        assert_eq!(app.selected_mod().unwrap().file, "foo-1.0.jar");
+        app.action("mod_toggle");
+        assert_eq!(app.mod_scan.mods[0].file, "foo-1.0.jar.disabled");
+        assert!(!app.mod_scan.mods[0].enabled);
+        // Toggling again re-enables it.
+        app.action("mod_toggle");
+        assert_eq!(app.mod_scan.mods[0].file, "foo-1.0.jar");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marks_toggle_multiple_mods() {
+        let dir = std::env::temp_dir().join(format!("mcctl-mod-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::write(dir.join("mods/a-1.0.jar"), vec![0u8; 8]).unwrap();
+        std::fs::write(dir.join("mods/b-2.0.jar"), vec![0u8; 8]).unwrap();
+        let cfg = Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app = App::new(cfg);
+        app.goto(View::Mods);
+        // Ctrl+click marks one, Shift+click marks the range from the anchor.
+        app.mark_mod(0, false);
+        app.mark_mod(1, true);
+        assert_eq!(app.mod_marks.len(), 2);
+        app.action("mod_toggle");
+        assert!(app.mod_scan.mods.iter().all(|m| !m.enabled));
+        assert!(app.mod_marks.is_empty(), "marks are cleared after applying");
+        let titles: Vec<&str> = app.sections().iter().map(|s| s.title).collect();
+        assert!(titles.contains(&"DISABLED MODS"), "{:?}", titles);
+        assert!(!titles.contains(&"ENABLED MODS"), "{:?}", titles);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_mod_jar(path: &Path, entry: &str, content: &str) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(entry, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn profile_switch_follows_server_java_and_mods() {
+        let dir = std::env::temp_dir().join(format!("mcctl-profile-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paper = dir.join("paper");
+        let forge = dir.join("forge");
+        for (root, motd) in [(&paper, "Paper server"), (&forge, "Forge server")] {
+            std::fs::create_dir_all(root.join("world")).unwrap();
+            std::fs::create_dir_all(root.join("mods")).unwrap();
+            std::fs::write(root.join("world/level.dat"), "world").unwrap();
+            std::fs::write(
+                root.join("server.properties"),
+                format!("level-name=world\nmotd={}\n", motd),
+            )
+            .unwrap();
+        }
+        write_mod_jar(
+            &paper.join("mods/paper-plugin-1.0.jar"),
+            "fabric.mod.json",
+            r#"{"id":"paper_plugin","name":"Paper Plugin","version":"1.0"}"#,
+        );
+        write_mod_jar(
+            &forge.join("mods/forge-mod-2.5.jar"),
+            "META-INF/mods.toml",
+            "[[mods]]\nmodId=\"forge_mod\"\nversion=\"2.5\"\ndisplayName=\"Forge Mod\"\n",
+        );
+
+        let mut app = App::new(Config {
+            server_dir: paper.to_string_lossy().into_owned(),
+            backup_dir: paper.join("backups").to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        // Build two distinct profiles (edits belong to the active profile).
+        {
+            let mut cfg = app.cfg.write().unwrap_or_else(|e| e.into_inner());
+            cfg.add_profile("paper");
+            cfg.add_profile("forge");
+            cfg.switch_profile("paper");
+            cfg.set("server_dir", paper.to_string_lossy().into_owned());
+            cfg.set(
+                "backup_dir",
+                paper.join("backups").to_string_lossy().into_owned(),
+            );
+            cfg.set("java", "java-paper".into());
+            cfg.switch_profile("forge");
+            cfg.set("server_dir", forge.to_string_lossy().into_owned());
+            cfg.set(
+                "backup_dir",
+                forge.join("backups").to_string_lossy().into_owned(),
+            );
+            cfg.set("java", "java-forge".into());
+            cfg.set("jvm_args", "-Xmx8G".into());
+            assert!(cfg.switch_profile("paper"));
+        }
+        app.after_profile_switch();
+        assert_eq!(app.cfg().server_dir, paper.to_string_lossy());
+        assert_eq!(app.cfg().java, "java-paper");
+        assert!(
+            app.props
+                .iter()
+                .any(|(k, v)| k == "motd" && v == "Paper server")
+        );
+        assert!(
+            app.mod_scan
+                .mods
+                .iter()
+                .any(|m| m.file == "paper-plugin-1.0.jar" && m.version == "1.0")
+        );
+
+        // Switch to the Forge server: folder, Java, JVM args and mods follow.
+        {
+            let mut cfg = app.cfg.write().unwrap_or_else(|e| e.into_inner());
+            assert!(cfg.switch_profile("forge"));
+        }
+        app.after_profile_switch();
+        assert_eq!(app.cfg().server_dir, forge.to_string_lossy());
+        assert_eq!(app.cfg().java, "java-forge");
+        assert_eq!(app.cfg().jvm_args, "-Xmx8G");
+        assert!(
+            app.props
+                .iter()
+                .any(|(k, v)| k == "motd" && v == "Forge server")
+        );
+        let forge_mod = app
+            .mod_scan
+            .mods
+            .iter()
+            .find(|m| m.file == "forge-mod-2.5.jar")
+            .expect("forge mod must be scanned after the switch");
+        assert_eq!(forge_mod.id, "forge_mod");
+        assert_eq!(forge_mod.version, "2.5");
+        assert!(
+            !app.mod_scan
+                .mods
+                .iter()
+                .any(|m| m.file == "paper-plugin-1.0.jar"),
+            "the previous server's mods must be gone"
+        );
+        // UI preferences are global, not per server.
+        assert_eq!(app.palette, app.cfg().ui_theme);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dashboard_shows_monitoring_history() {
+        let mut app = App::new(Config::default());
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1) as f32;
+        for (cpu, rss) in [(10.0, 100_000), (55.0, 120_000), (100.0 * cores, 140_000)] {
+            app.perf_history.push_back(monitoring::Sample {
+                cpu,
+                rss_kb: rss,
+                tps: Some(19.8),
+            });
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(text.contains("cpu"), "{}", text);
+        // Per-core CPU is normalized to machine-wide percent, with the
+        // raw figure shown in cores.
+        assert!(text.contains("100%"), "{}", text);
+        assert!(text.contains("cores"), "{}", text);
+        assert!(text.contains("tps"), "{}", text);
+        assert!(text.contains("19.8"), "{}", text);
+        assert!(
+            text.contains('█') || text.contains('▅'),
+            "sparkline glyphs must render"
+        );
+    }
+
+    #[test]
+    fn player_history_dedupes_repeated_snapshots() {
+        let mut app = App::new(Config::default());
+        let events = vec![
+            PlayerEvent {
+                time: "12:00".into(),
+                player: "Steve".into(),
+                action: "joined".into(),
+            },
+            PlayerEvent {
+                time: "11:59".into(),
+                player: "Alex".into(),
+                action: "left".into(),
+            },
+        ];
+        app.remember_events(&events);
+        app.remember_events(&events); // the same tail again
+        assert_eq!(app.player_history.len(), 2);
+        let newer = vec![
+            PlayerEvent {
+                time: "12:01".into(),
+                player: "Steve".into(),
+                action: "left".into(),
+            },
+            events[0].clone(),
+        ];
+        app.remember_events(&newer);
+        assert_eq!(app.player_history.len(), 3);
+        assert_eq!(app.player_history.back().unwrap().time, "12:01");
+    }
+
+    #[test]
+    fn perf_history_is_capped() {
+        let mut app = App::new(Config::default());
+        for i in 0..200 {
+            app.tx
+                .send(Msg::Sample(monitoring::Sample {
+                    cpu: i as f32,
+                    rss_kb: 1,
+                    tps: None,
+                }))
+                .unwrap();
+            app.drain_messages();
+        }
+        assert_eq!(app.perf_history.len(), 150);
+        assert_eq!(app.perf_history.back().unwrap().cpu, 199.0);
+    }
+
+    #[test]
+    fn input_supports_word_editing_shortcuts() {
+        let mut app = App::new(Config::default());
+        app.input = InputTarget::Console;
+        app.console_input = "say hello world".into();
+        // Ctrl+Backspace is often sent as Ctrl+H: delete the previous word.
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert_eq!(app.console_input, "say hello ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.console_input, "say ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.console_input, "");
+        // Arrows move the cursor; typing inserts at it.
+        app.console_input = "abc".into();
+        app.input_cursor = None;
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(app.console_input, "abXc");
+        // A control chord must never insert its letter.
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert!(!app.console_input.contains('h'));
+    }
+
+    #[test]
+    fn mod_search_filters_rows_live() {
+        let dir = std::env::temp_dir().join(format!("mcctl-mod-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::write(dir.join("mods/sodium-0.5.11.jar"), vec![0u8; 8]).unwrap();
+        std::fs::write(dir.join("mods/lithium-0.12.jar"), vec![0u8; 8]).unwrap();
+        let cfg = Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app = App::new(cfg);
+        app.goto(View::Mods);
+        // The chip pinned at the top opens the search prompt.
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let rect = app.mod_search_rect.expect("search chip must be drawn");
+        app.click_at(Position {
+            x: rect.x + 1,
+            y: rect.y,
+        });
+        assert_eq!(app.input, InputTarget::ModSearch);
+        for ch in "sod".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.mod_search, "sod");
+        assert_eq!(app.mod_filter.indices().len(), 1);
+        // Enter closes the prompt but keeps the filter.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input, InputTarget::None);
+        assert_eq!(app.mod_search, "sod");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6251,9 +7467,10 @@ mod tests {
         assert!(text.contains("Mods"));
         assert!(text.contains("2 installed"));
         assert!(text.contains("mods/"));
-        assert!(text.contains("fabric-api-0.92.2.jar"));
+        // Metadata falls back to the file name when the jar is not a zip.
+        assert!(text.contains("fabric-api"));
         assert!(text.contains("0.92.2"));
-        assert!(text.contains("sodium-0.5.11.jar"));
+        assert!(text.contains("sodium"));
         assert!(text.contains("0.5.11"));
         assert!(app.row_rects.iter().any(|(i, _)| *i == 1));
 
@@ -6334,6 +7551,17 @@ mod tests {
         assert!(settings.contains("Server jar"));
         assert!(settings.contains("Theme"));
         assert!(settings.contains("▾"));
+        // Actions sit below the fold on a 26-row terminal; moving the
+        // selection to the last one must bring both chips into view.
+        let reset_idx = app
+            .sections()
+            .iter()
+            .flat_map(|s| s.rows.iter())
+            .position(|r| r.action.as_deref() == Some("reset"))
+            .unwrap();
+        app.list_selected = reset_idx;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let settings = dump(&terminal);
         assert!(settings.contains("[ save settings ]"));
         assert!(settings.contains("[ reset to detected defaults ]"));
         // Dropdown rows still open their inline options.
@@ -6484,6 +7712,7 @@ mod tests {
             mod_count: 148,
             ..Default::default()
         };
+        app.remember_events(&app.snapshot.events.clone());
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let online = dump(&terminal);
         assert!(online.contains("online"));
