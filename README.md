@@ -2,29 +2,23 @@
 
 Your Minecraft server, in one terminal window.
 
-mcctl is a fast terminal app for managing a Minecraft server: status, players, console, logs, backups, mods, properties and settings in one place. It ships as a single binary for Linux and Windows.
+mcctl is a fast terminal UI for managing a Minecraft server: status, players, console, logs, backups, mods, properties, settings and diagnostics in one place. It ships as a single binary for Linux and Windows.
 
 ![mcctl Dashboard](docs/screenshots/dashboard.png)
 
-## What it does
+## Features
 
-- Shows if the server is online, who is playing, plus memory and uptime.
-- Starts, stops and restarts the server, and sends console commands.
-- Reads logs with level filters and search, and can pause or follow them.
-- Creates, restores and prunes backups.
-- Edits `server.properties` with readable names and inline dropdowns.
-- Finds tunnel agents (playit, ngrok, cloudflared, FRP, SSH, ...) and copies your public URL.
-- Lets you pick a server icon, server folder or Java binary with the native file dialog.
-- Runs Doctor checks for Java, EULA, world, tmux/RCON and config.
-- Checks GitHub for a newer release and can update itself.
+- **Live status** — online/offline, players, memory and uptime.
+- **Server control** — start, stop, restart and send console commands.
+- **Logs** — level filters, search, pause and follow.
+- **Backups** — create, restore and prune.
+- **Properties** — edit `server.properties` with readable names and inline dropdowns.
+- **Agents** — finds tunnel and proxy processes (playit, ngrok, cloudflared, FRP, SSH, ...) and copies your public URL.
+- **Native pickers** — choose the server icon, server folder, backup folder or Java binary in the system dialog.
+- **Doctor** — checks Java, EULA, world, tmux/RCON and config.
+- **Updates** — checks releases, shows what's new and can update itself.
 
-## Why it is convenient
-
-- Everything is one keypress away (`1`-`9`, `0`, `s`).
-- Mouse and keyboard both work.
-- No hand-editing config or properties files.
-- One binary. No Python, Node or other runtime needed.
-- Shares its config with the Python CLI.
+Everything is one keypress away (`1`-`9`, `0`, `s`), and both mouse and keyboard work.
 
 ## Screenshots
 
@@ -38,11 +32,9 @@ mcctl is a fast terminal app for managing a Minecraft server: status, players, c
 | **Properties** | **Doctor** |
 | ![Properties](docs/screenshots/properties.png) | ![Doctor](docs/screenshots/doctor.png) |
 
-## Download
-
-Prebuilt releases are on GitHub: [Releases](https://github.com/asffxx/mcctl/releases/latest) (`mcctl-linux-x86_64.tar.gz`, `mcctl-windows-x86_64.zip`). The same builds live in `dist/` and need no Rust, Cargo, Python or compiler.
-
 ## Install
+
+Prebuilt releases are on GitHub: [Releases](https://github.com/asffxx/mcctl/releases/latest) (`mcctl-linux-x86_64.tar.gz`, `mcctl-windows-x86_64.zip`). The same builds live in `dist/` and need no compiler or runtime.
 
 Linux:
 
@@ -61,24 +53,21 @@ Both put `mcctl` on your PATH. Run the binary directly from `dist/` if you do no
 From source (needs Rust):
 
 ```bash
-bash install.sh                  # Linux
-.\install-windows.ps1            # Windows
+bash install.sh
 ```
 
-## Use
+```powershell
+.\install-windows.ps1
+```
+
+## Usage
 
 ```bash
-mcctl          # open the TUI
-mcctl status   # status table (--watch, --json)
-mcctl start    # start in tmux
-mcctl stop     # graceful stop (--force to kill)
-mcctl console  # interactive console, or: mcctl console list
-mcctl backup create --label before-update
-mcctl props max-players 10
-mcctl doctor
+mcctl            # open the TUI (wrapper installed by install.sh)
+mcctl-rs         # run the binary directly
+mcctl-rs --help  # usage and keys
+mcctl-rs --version
 ```
-
-Run `mcctl --help` for every command.
 
 ## Keys
 
@@ -89,7 +78,7 @@ Run `mcctl --help` for every command.
 | `Enter` | Run action, open view, send command, choose dropdown value |
 | `Tab` | Complete console command |
 | `a` | Toggle advanced properties (or autodetect server folder in Setup) |
-| `c` / `r` | New backup, rescan agents, rerun Doctor |
+| `c` / `r` | Backups: new backup · Agents: rescan · Doctor: rerun |
 | `Esc` | Close dropdown or modal, leave console input |
 | `Ctrl+T` | Cycle theme |
 | `Ctrl+S` | Save settings |
@@ -101,7 +90,7 @@ Run `mcctl --help` for every command.
 Linux: `~/.config/mcctl/config.json`
 Windows: `%APPDATA%\mcctl\config.json`
 
-`mcctl config` prints the active config. `mcctl config --init` writes a starter file.
+The file is read at startup and written from Settings (`Ctrl+S`, or the save action).
 
 On Windows the server runs as a detached process and console commands use RCON, so set `enable-rcon=true` and `rcon.password` in `server.properties`.
 
@@ -110,7 +99,7 @@ On Windows the server runs as a detached process and console commands use RCON, 
 ```bash
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
-cargo test --release
+cargo test --all
 ```
 
-`make snapshot` dumps golden frames for every view. `make install` rebuilds and installs the binary and wrapper.
+`make check` runs all of the above plus a release build. `make install` rebuilds and installs the binary and wrapper.
