@@ -74,7 +74,7 @@ pub fn detect_icon_style() -> String {
     "unicode".into()
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Rcon {
     #[serde(default = "d_host")]
     pub host: String,
@@ -99,6 +99,62 @@ impl Default for Rcon {
             port: d_rport(),
             password: d_empty(),
         }
+    }
+}
+
+/// One named server instance. The top-level Config fields mirror the active
+/// profile so the Python CLI keeps reading the same JSON.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct Profile {
+    #[serde(default)]
+    pub server_dir: String,
+    #[serde(default)]
+    pub java: String,
+    #[serde(default)]
+    pub jvm_args: String,
+    #[serde(default)]
+    pub jar: String,
+    #[serde(default)]
+    pub console_mode: String,
+    #[serde(default)]
+    pub tmux_session: String,
+    #[serde(default)]
+    pub ping_host: String,
+    #[serde(default)]
+    pub ping_port: u16,
+    #[serde(default)]
+    pub backup_dir: String,
+    #[serde(default)]
+    pub rcon: Rcon,
+}
+
+impl Profile {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            server_dir: cfg.server_dir.clone(),
+            java: cfg.java.clone(),
+            jvm_args: cfg.jvm_args.clone(),
+            jar: cfg.jar.clone(),
+            console_mode: cfg.console_mode.clone(),
+            tmux_session: cfg.tmux_session.clone(),
+            ping_host: cfg.ping_host.clone(),
+            ping_port: cfg.ping_port,
+            backup_dir: cfg.backup_dir.clone(),
+            rcon: cfg.rcon.clone(),
+        }
+    }
+
+    fn apply_to(&self, cfg: &mut Config) {
+        cfg.server_dir = self.server_dir.clone();
+        cfg.java = self.java.clone();
+        cfg.jvm_args = self.jvm_args.clone();
+        cfg.jar = self.jar.clone();
+        cfg.console_mode = self.console_mode.clone();
+        cfg.tmux_session = self.tmux_session.clone();
+        cfg.ping_host = self.ping_host.clone();
+        cfg.ping_port = self.ping_port;
+        cfg.backup_dir = self.backup_dir.clone();
+        cfg.rcon = self.rcon.clone();
     }
 }
 
@@ -134,6 +190,11 @@ pub struct Config {
     pub ui_theme: String,
     #[serde(default = "d_icons")]
     pub ui_icons: String,
+    /// Named server instances; the top-level fields mirror `active_profile`.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Profile>,
+    #[serde(default)]
+    pub active_profile: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -182,6 +243,8 @@ impl Default for Config {
             extra_commands: Vec::new(),
             ui_theme: d_theme(),
             ui_icons: d_icons(),
+            profiles: BTreeMap::new(),
+            active_profile: String::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -189,6 +252,12 @@ impl Default for Config {
 
 impl Config {
     pub fn path() -> PathBuf {
+        // Lets a dev build test against a scratch config.
+        if let Ok(path) = std::env::var("MCCTL_CONFIG")
+            && !path.trim().is_empty()
+        {
+            return PathBuf::from(path);
+        }
         let dir = dirs::config_dir().unwrap_or_else(|| home().join(".config"));
         dir.join("mcctl").join("config.json")
     }
@@ -205,6 +274,12 @@ impl Config {
                         .join("backups")
                         .to_string_lossy()
                         .into_owned();
+                }
+                if cfg.profiles.is_empty() {
+                    // The top-level fields become the first profile.
+                    cfg.active_profile = "default".into();
+                    cfg.profiles
+                        .insert("default".into(), Profile::from_config(&cfg));
                 }
                 cfg
             }
@@ -231,6 +306,94 @@ impl Config {
             p.push(part);
         }
         p
+    }
+
+    /// Name of the active profile ("default" for configs that predate profiles).
+    pub fn profile_name(&self) -> String {
+        if self.active_profile.is_empty() {
+            "default".into()
+        } else {
+            self.active_profile.clone()
+        }
+    }
+
+    /// Store the current top-level server settings under the active profile.
+    fn capture_active(&mut self) {
+        let name = self.profile_name();
+        let profile = Profile::from_config(self);
+        self.profiles.insert(name.clone(), profile);
+        self.active_profile = name;
+    }
+
+    /// Switch the active server. Returns false for an unknown name.
+    pub fn switch_profile(&mut self, name: &str) -> bool {
+        if !self.profiles.contains_key(name) {
+            return false;
+        }
+        if self.profile_name() == name {
+            return true;
+        }
+        self.capture_active();
+        let Some(profile) = self.profiles.get(name).cloned() else {
+            return false;
+        };
+        profile.apply_to(self);
+        self.active_profile = name.to_string();
+        true
+    }
+
+    /// Save the current settings as a new profile and switch to it.
+    pub fn add_profile(&mut self, name: &str) -> String {
+        let name = self.unique_profile_name(name);
+        self.capture_active();
+        self.profiles
+            .insert(name.clone(), Profile::from_config(self));
+        self.active_profile = name.clone();
+        name
+    }
+
+    /// Remove a profile; if it was active, another one becomes active.
+    pub fn remove_profile(&mut self, name: &str) -> bool {
+        if self.profiles.len() < 2 || self.profiles.remove(name).is_none() {
+            return false;
+        }
+        if self.profile_name() == name
+            && let Some((next, profile)) = self
+                .profiles
+                .iter()
+                .next()
+                .map(|(k, v)| (k.clone(), v.clone()))
+        {
+            profile.apply_to(self);
+            self.active_profile = next;
+        }
+        true
+    }
+
+    fn unique_profile_name(&self, base: &str) -> String {
+        let base: String = base
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(32)
+            .collect();
+        let base = if base.is_empty() {
+            "server".to_string()
+        } else {
+            base
+        };
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.profiles.contains_key(&name) {
+            name = format!("{}-{}", base, n);
+            n += 1;
+        }
+        name
     }
 
     pub fn set(&mut self, key: &str, value: String) {
@@ -266,6 +429,9 @@ impl Config {
                 self.extra.insert(key.to_string(), Value::String(value));
             }
         }
+        // Edits belong to the active profile; keep its snapshot in sync so a
+        // later switch cannot overwrite them with stale values.
+        self.capture_active();
     }
 }
 
@@ -285,6 +451,57 @@ mod tests {
             "tilde must be expanded like the Python CLI"
         );
         assert!(path.ends_with("mc-test/world/level.dat"));
+    }
+
+    #[test]
+    fn profiles_switch_and_keep_settings_per_server() {
+        let mut cfg = Config {
+            server_dir: "/srv/a".into(),
+            java: "java17".into(),
+            jvm_args: "-Xmx2G".into(),
+            ..Default::default()
+        };
+        cfg.add_profile("a");
+        cfg.set("server_dir", "/srv/b".into());
+        cfg.set("java", "java21".into());
+        cfg.set("jvm_args", "-Xmx8G".into());
+        cfg.add_profile("b");
+        cfg.set("server_dir", "/srv/c".into());
+
+        assert_eq!(cfg.profile_name(), "b");
+        assert!(cfg.switch_profile("a"));
+        assert_eq!(cfg.server_dir, "/srv/b");
+        assert_eq!(cfg.java, "java21");
+        assert_eq!(cfg.jvm_args, "-Xmx8G");
+        assert!(cfg.switch_profile("b"));
+        assert_eq!(cfg.server_dir, "/srv/c");
+        assert!(!cfg.switch_profile("missing"));
+
+        // Round-trips through JSON like a real config file.
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.profiles.len(), 3);
+        assert_eq!(back.profile_name(), "b");
+        assert_eq!(back.profiles["a"].jvm_args, "-Xmx8G");
+    }
+
+    #[test]
+    fn removing_the_active_profile_switches_to_another() {
+        let mut cfg = Config::default();
+        cfg.add_profile("one");
+        cfg.add_profile("two");
+        assert!(cfg.remove_profile("two"));
+        assert_eq!(cfg.profile_name(), "default");
+        assert!(cfg.remove_profile("default"));
+        assert_eq!(cfg.profile_name(), "one");
+        assert!(!cfg.remove_profile("one"), "the last profile must stay");
+    }
+
+    #[test]
+    fn old_config_without_profiles_still_loads() {
+        let cfg: Config = serde_json::from_str(r#"{"server_dir":"/tmp/mc-test"}"#).unwrap();
+        assert!(cfg.profiles.is_empty());
+        assert_eq!(cfg.profile_name(), "default");
     }
 
     #[test]

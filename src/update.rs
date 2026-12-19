@@ -86,6 +86,11 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// Dev builds must never be replaced by a release binary.
+pub fn is_dev_build() -> bool {
+    current_version().contains("-dev")
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Identifier {
     Number(u64),
@@ -406,6 +411,9 @@ fn replace_current_exe(new_bin: &Path) -> Result<(), String> {
 /// Download and install the release. The running process keeps the old code;
 /// the new binary is used on the next start.
 pub fn apply_update(info: &UpdateInfo) -> Result<String, String> {
+    if is_dev_build() {
+        return Err("this is a dev build - not replacing it with a release".into());
+    }
     let tmp = std::env::temp_dir().join(format!("mcctl-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
@@ -492,6 +500,14 @@ mod tests {
     fn up_to_date_release_is_ignored() {
         let json = format!(r#"{{"tag_name":"v{}","assets":[]}}"#, current_version());
         assert_eq!(parse_release(&json).unwrap(), None);
+    }
+
+    #[test]
+    fn dev_version_is_never_offered_an_older_release() {
+        // A dev build carries a version above the last release, so the latest
+        // release must not be offered as an update.
+        let json = r#"{"tag_name":"v1.2.0","assets":[]}"#;
+        assert_eq!(parse_release_for(json, "1.3.0-dev").unwrap(), None);
     }
 
     #[test]

@@ -6,6 +6,8 @@ mod config;
 mod core;
 mod dialog;
 mod icons;
+mod mods;
+mod monitoring;
 mod themes;
 mod update;
 
