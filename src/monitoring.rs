@@ -13,6 +13,7 @@ pub struct Sample {
 }
 
 /// utime + stime in clock ticks from `/proc/<pid>/stat`.
+#[cfg(unix)]
 pub fn parse_stat_ticks(stat: &str) -> Option<u64> {
     // The comm field can contain spaces and parentheses; fields follow ")".
     let rest = &stat[stat.rfind(')')? + 1..];
@@ -111,6 +112,7 @@ pub fn sparkline(values: &[f32], width: usize, max: f32) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn stat_ticks_survive_spaces_in_the_command_name() {
         // state, ppid, ... utime=100 (field 14), stime=50 (field 15).
