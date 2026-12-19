@@ -10,7 +10,7 @@ env:
 
 jobs:
   quality:
-    name: fmt, clippy, test, build
+    name: fmt, clippy, test, build (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +26,22 @@ jobs:
         run: cargo test --all
       - name: Golden frames
         run: cargo test --release dump_all_views -- --ignored
+      - name: Build release
+        run: cargo build --release
+
+  windows:
+    name: clippy, test, build (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --all
       - name: Build release
         run: cargo build --release
 
