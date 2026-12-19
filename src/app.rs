@@ -2031,7 +2031,7 @@ impl App {
             thread::spawn(move || {
                 let r =
                     backups::prune_backups(&cfg.read().unwrap_or_else(|e| e.into_inner()), keep);
-                let _ = tx.send(Msg::Notify(r.unwrap_or_else(|e| e)));
+                let _ = tx.send(Msg::Notify(r.unwrap_or_else(|e| format!("error: {}", e))));
             });
         } else if let Some(name) = action.strip_prefix("restore:") {
             if !core::find_server_processes(&self.cfg()).is_empty() {
@@ -2045,7 +2045,7 @@ impl App {
             thread::spawn(move || {
                 let r =
                     backups::restore_backup(&cfg.read().unwrap_or_else(|e| e.into_inner()), &name);
-                let _ = tx.send(Msg::Notify(r.unwrap_or_else(|e| e)));
+                let _ = tx.send(Msg::Notify(r.unwrap_or_else(|e| format!("error: {}", e))));
             });
         }
         self.dirty = true;
