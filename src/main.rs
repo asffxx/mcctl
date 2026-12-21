@@ -4,12 +4,18 @@ mod app;
 mod backups;
 mod config;
 mod core;
+mod crash;
 mod dialog;
 mod icons;
+mod import;
+mod install;
 mod mods;
 mod monitoring;
+mod schedule;
+mod server_update;
 mod themes;
 mod update;
+mod world;
 
 use config::Config;
 use crossterm::cursor::Show;

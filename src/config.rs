@@ -352,6 +352,24 @@ impl Config {
         name
     }
 
+    /// Create a new profile for a server folder, reusing the current Java
+    /// and JVM settings, and switch to it. The previous profile is untouched.
+    pub fn add_profile_for(&mut self, base: &str, server_dir: &str) -> String {
+        let name = self.unique_profile_name(base);
+        self.capture_active();
+        let mut profile = Profile::from_config(self);
+        profile.server_dir = server_dir.to_string();
+        profile.jar = "auto".into();
+        profile.backup_dir = Path::new(server_dir)
+            .join("backups")
+            .to_string_lossy()
+            .into_owned();
+        self.profiles.insert(name.clone(), profile.clone());
+        self.active_profile = name.clone();
+        profile.apply_to(self);
+        name
+    }
+
     /// Remove a profile; if it was active, another one becomes active.
     pub fn remove_profile(&mut self, name: &str) -> bool {
         if self.profiles.len() < 2 || self.profiles.remove(name).is_none() {
@@ -483,6 +501,28 @@ mod tests {
         assert_eq!(back.profiles.len(), 3);
         assert_eq!(back.profile_name(), "b");
         assert_eq!(back.profiles["a"].jvm_args, "-Xmx8G");
+    }
+
+    #[test]
+    fn add_profile_for_leaves_the_previous_profile_untouched() {
+        let mut cfg = Config {
+            server_dir: "/srv/original".into(),
+            java: "java21".into(),
+            jvm_args: "-Xmx8G".into(),
+            jar: "paper.jar".into(),
+            ..Default::default()
+        };
+        let name = cfg.add_profile_for("paper-1.21", "/srv/new");
+        assert_eq!(name, "paper-1-21");
+        assert_eq!(cfg.profile_name(), "paper-1-21");
+        assert_eq!(cfg.server_dir, "/srv/new");
+        assert_eq!(cfg.jar, "auto");
+        assert_eq!(cfg.java, "java21");
+        assert_eq!(cfg.jvm_args, "-Xmx8G");
+        assert_eq!(cfg.backup_dir, "/srv/new/backups");
+        assert!(cfg.switch_profile("default"));
+        assert_eq!(cfg.server_dir, "/srv/original");
+        assert_eq!(cfg.jar, "paper.jar");
     }
 
     #[test]

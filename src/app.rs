@@ -3,12 +3,18 @@ use crate::agents::{self, Agent};
 use crate::backups::{self, BackupInfo};
 use crate::config::Config;
 use crate::core::{self, Ping, PlayerEvent, ProcInfo};
+use crate::crash;
 use crate::dialog::{self, FileFilter};
 use crate::icons;
+use crate::import;
+use crate::install::{self, Software};
 use crate::mods::{self, ModScan};
 use crate::monitoring;
+use crate::schedule::{self, OnlinePolicy};
+use crate::server_update;
 use crate::themes::{self, Palette};
 use crate::update::{self, UpdateInfo};
+use crate::world;
 use chrono::Local;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{
@@ -41,6 +47,12 @@ pub enum View {
     Mods,
     Props,
     Doctor,
+    Crash,
+    World,
+    Install,
+    Import,
+    Updates,
+    Maintenance,
     Settings,
     Setup,
 }
@@ -55,6 +67,12 @@ const NAV: &[(View, &str, &str)] = &[
     (View::Mods, "Mods", "7"),
     (View::Props, "Properties", "8"),
     (View::Doctor, "Doctor", "9"),
+    (View::Crash, "Crash", "c"),
+    (View::World, "World", "w"),
+    (View::Install, "Install", "i"),
+    (View::Import, "Import", "m"),
+    (View::Updates, "Updates", "u"),
+    (View::Maintenance, "Maintenance", "t"),
     (View::Settings, "Settings", "0"),
     (View::Setup, "Setup", "s"),
 ];
@@ -121,6 +139,10 @@ enum DropKind {
     Icons,
     Keep,
     LogLevel,
+    Software,
+    ScheduleInterval(schedule::Kind),
+    ScheduleWarn,
+    SchedulePolicy,
     Setting(String),
 }
 
@@ -151,6 +173,14 @@ enum Msg {
     Sample(monitoring::Sample),
     /// Self-update finished.
     UpdateDone(Result<String, String>),
+    /// An install/import worker updated the profile list and active server.
+    ProfileReady(Result<String, String>),
+    /// Server/mod update check finished.
+    SrvUpdatePlan(Box<server_update::UpdatePlan>),
+    /// Server update test/apply/rollback finished.
+    SrvUpdateDone(Result<String, String>),
+    /// Schedule changed (tick, manual run or UI edit).
+    Schedule(Box<schedule::ServerSchedule>, Option<String>),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -791,6 +821,27 @@ pub struct App {
     perf_history: VecDeque<monitoring::Sample>,
     /// Player joins/leaves accumulated beyond the 12-line log tail.
     player_history: VecDeque<PlayerEvent>,
+    /// Last crash analyzer result for the Crash view.
+    crash_findings: Vec<crash::Finding>,
+    /// Last world inspection result for the World view.
+    world_report: Option<world::WorldReport>,
+    /// Server installer form and cached preview.
+    install_software: Software,
+    install_version: String,
+    install_target: String,
+    install_plan: Option<install::Plan>,
+    /// World import form and cached preview.
+    import_source: String,
+    import_target: String,
+    import_plan: Option<import::ImportPlan>,
+    import_error: Option<String>,
+    /// Server software and mod update plan for the Updates view.
+    srv_update_plan: Option<server_update::UpdatePlan>,
+    srv_update_checking: bool,
+    srv_update_status: String,
+    srv_update_backups: Vec<server_update::UpdateBackup>,
+    /// Scheduled maintenance for the active server.
+    schedule: schedule::ServerSchedule,
     /// Set while a start request is in flight, before the server process
     /// appears in the process scan. Cleared once online, stopped, or timed out.
     starting_since: Option<Instant>,
@@ -921,6 +972,21 @@ impl App {
             mod_search_rect: None,
             perf_history: VecDeque::new(),
             player_history: VecDeque::new(),
+            crash_findings: Vec::new(),
+            world_report: None,
+            install_software: Software::Paper,
+            install_version: String::new(),
+            install_target: String::new(),
+            install_plan: None,
+            import_source: String::new(),
+            import_target: String::new(),
+            import_plan: None,
+            import_error: None,
+            srv_update_plan: None,
+            srv_update_checking: false,
+            srv_update_status: String::new(),
+            srv_update_backups: Vec::new(),
+            schedule: schedule::ServerSchedule::default(),
             starting_since: None,
             icon_preview: None,
             icon_preview_rects: Vec::new(),
@@ -1000,6 +1066,28 @@ impl App {
         if view == View::Doctor {
             let checks = compute_doctor(&self.cfg());
             self.doctor = checks;
+        }
+        if view == View::Crash {
+            let findings = crash::analyze(&self.cfg());
+            self.crash_findings = findings;
+        }
+        if view == View::World {
+            let report = world::inspect(&self.cfg());
+            self.world_report = Some(report);
+        }
+        if view == View::Install {
+            self.refresh_install_plan();
+        }
+        if view == View::Import {
+            self.refresh_import_plan();
+        }
+        if view == View::Updates {
+            self.refresh_srv_update_backups();
+            self.refresh_mods();
+        }
+        if view == View::Maintenance {
+            let cfg = self.cfg().clone();
+            self.schedule = schedule::load(&cfg);
         }
         self.dirty = true;
     }
@@ -1457,6 +1545,651 @@ impl App {
                     },
                 ]
             }
+            View::Crash => {
+                let mut rows: Vec<Row> = Vec::new();
+                if self.crash_findings.is_empty() {
+                    rows.push(Row::plain(
+                        "analysis",
+                        "no known crash causes found in logs",
+                    ));
+                } else {
+                    for finding in &self.crash_findings {
+                        rows.push(Row::plain(
+                            format!("{} [{}]", finding.cause, finding.confidence.label()),
+                            finding.detail.clone(),
+                        ));
+                        for line in &finding.evidence {
+                            rows.push(Row::plain("evidence", line.clone()));
+                        }
+                        rows.push(Row::plain("try", finding.advice.clone()));
+                    }
+                }
+                vec![
+                    Section {
+                        title: "FINDINGS",
+                        rows,
+                    },
+                    Section {
+                        title: "ACTIONS",
+                        rows: vec![
+                            Row::action("analyze", "analyze logs again", "crash_analyze"),
+                            Row::action(
+                                "export",
+                                "export diagnostic report (redacted)",
+                                "crash_export",
+                            ),
+                        ],
+                    },
+                ]
+            }
+            View::World => {
+                let report = self
+                    .world_report
+                    .clone()
+                    .unwrap_or_else(|| world::inspect(&self.cfg()));
+                let recent: Vec<String> = if self.log_lines.is_empty() {
+                    let cfg = self.cfg();
+                    core::tail_lines(&core::latest_log(&cfg), 200)
+                } else {
+                    self.log_lines.iter().cloned().collect()
+                };
+                let chunky = world::chunky_info(&self.cfg(), &recent);
+                let mut usage_rows: Vec<Row> = Vec::new();
+                if !report.world_exists {
+                    usage_rows.push(Row::plain(
+                        "world",
+                        format!("missing '{}' folder", report.level),
+                    ));
+                } else {
+                    for dim in &report.dimensions {
+                        usage_rows.push(Row::plain(
+                            dim.name.to_lowercase(),
+                            if dim.exists {
+                                backups::human_size(dim.bytes)
+                            } else {
+                                "not present".into()
+                            },
+                        ));
+                    }
+                    for folder in &report.folders {
+                        usage_rows.push(Row::plain(
+                            folder.path.clone(),
+                            format!(
+                                "{} · {} file(s)",
+                                backups::human_size(folder.bytes),
+                                folder.files
+                            ),
+                        ));
+                    }
+                    usage_rows.push(Row::plain("total", backups::human_size(report.total_bytes)));
+                }
+                let check_rows: Vec<Row> = report
+                    .checks
+                    .iter()
+                    .map(|check| {
+                        Row::plain(
+                            check.name.clone(),
+                            format!("{}  {}", if check.ok { "ok" } else { "!" }, check.detail),
+                        )
+                    })
+                    .collect();
+                let warning_rows: Vec<Row> = if report.warnings.is_empty() {
+                    vec![Row::plain("", "none")]
+                } else {
+                    report
+                        .warnings
+                        .iter()
+                        .map(|w| Row::plain("warning", w.clone()))
+                        .collect()
+                };
+                let cleanup_rows: Vec<Row> = if report.cleanup.is_empty() {
+                    vec![Row::plain("", "nothing to clean up")]
+                } else {
+                    report
+                        .cleanup
+                        .iter()
+                        .map(|item| {
+                            Row::plain(
+                                item.what.clone(),
+                                format!("{} · {}", item.detail, backups::human_size(item.bytes)),
+                            )
+                        })
+                        .collect()
+                };
+                let chunky_rows = if chunky.installed {
+                    vec![Row::plain(
+                        "chunky",
+                        format!(
+                            "{} · {}",
+                            chunky.jar.clone().unwrap_or_default(),
+                            chunky
+                                .progress
+                                .map(|p| format!("{:.1}%", p))
+                                .unwrap_or_else(|| "idle".into())
+                        ),
+                    )]
+                } else {
+                    vec![Row::plain("chunky", "not installed in server/ or plugins/")]
+                };
+                let mut action_rows = vec![Row::action("scan", "scan world again", "world_scan")];
+                if chunky.installed {
+                    action_rows.push(Row::action("chunky", "start pregeneration", "chunky_start"));
+                    action_rows.push(Row::action(
+                        "chunky",
+                        "cancel pregeneration",
+                        "chunky_cancel",
+                    ));
+                }
+                vec![
+                    Section {
+                        title: "USAGE",
+                        rows: usage_rows,
+                    },
+                    Section {
+                        title: "CHECKS",
+                        rows: check_rows,
+                    },
+                    Section {
+                        title: "WARNINGS",
+                        rows: warning_rows,
+                    },
+                    Section {
+                        title: "CLEANUP (REPORT ONLY)",
+                        rows: cleanup_rows,
+                    },
+                    Section {
+                        title: "CHUNKY",
+                        rows: chunky_rows,
+                    },
+                    Section {
+                        title: "ACTIONS",
+                        rows: action_rows,
+                    },
+                ]
+            }
+            View::Install => {
+                let editing_version = matches!(
+                    &self.input,
+                    InputTarget::Field(f) if f == "install:version"
+                );
+                let editing_target = matches!(
+                    &self.input,
+                    InputTarget::Field(f) if f == "install:target"
+                );
+                let version_shown = if editing_version {
+                    cursor_text(&self.edit_buffer, self.input_cursor)
+                } else if self.install_version.trim().is_empty() {
+                    "(enter version, e.g. 1.21.4)".into()
+                } else {
+                    self.install_version.clone()
+                };
+                let target_shown = if editing_target {
+                    cursor_text(&self.edit_buffer, self.input_cursor)
+                } else if self.install_target.trim().is_empty() {
+                    "(choose an empty or new folder)".into()
+                } else {
+                    self.install_target.clone()
+                };
+                let plan = self.install_plan.as_ref();
+                let java_value = match plan {
+                    Some(p) if p.java_required > 0 => match p.java_detected {
+                        Some(det) if det >= p.java_required => {
+                            format!("needs {} · found {} (ok)", p.java_required, det)
+                        }
+                        Some(det) => format!("needs {} · found {} (too old)", p.java_required, det),
+                        None => format!(
+                            "needs {} · not detected from {}",
+                            p.java_required,
+                            self.cfg().java
+                        ),
+                    },
+                    _ => "enter a Minecraft version to check".into(),
+                };
+                let disk_value = match plan {
+                    Some(p) => format!(
+                        "need {} · free {}",
+                        backups::human_size(p.disk_need),
+                        p.disk_free
+                            .map(backups::human_size)
+                            .unwrap_or_else(|| "unknown".into())
+                    ),
+                    None => "unknown".into(),
+                };
+                let memory_value = plan
+                    .map(|p| p.memory.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "(default)".into());
+                let installer_rows = vec![
+                    Row::dropdown("Software", self.install_software.name(), "install_software"),
+                    Row::action("Minecraft version", version_shown, "install_version"),
+                    Row::action("Install folder", target_shown, "install_target"),
+                    Row::plain("Java", java_value),
+                    Row::plain("Memory", memory_value),
+                    Row::plain("Disk space", disk_value),
+                ];
+                let step_rows = match plan {
+                    Some(p) if !p.steps.is_empty() => p
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .map(|(i, step)| {
+                            Row::plain(format!("{}. {}", i + 1, step.title), step.detail.clone())
+                        })
+                        .collect(),
+                    _ => vec![Row::plain("", "no preview yet")],
+                };
+                let warning_rows: Vec<Row> = match plan {
+                    Some(p) if p.warnings.is_empty() => vec![Row::plain("", "none")],
+                    Some(p) => p
+                        .warnings
+                        .iter()
+                        .map(|w| Row::plain("warning", w.clone()))
+                        .collect(),
+                    None => vec![Row::plain("", "none")],
+                };
+                let can_install = plan.is_some_and(|p| p.can_install);
+                let resumable = plan.is_some_and(|p| p.resumable);
+                let install_label = if !can_install {
+                    "fix warnings to install"
+                } else if resumable {
+                    "resume download and install"
+                } else {
+                    "download and install"
+                };
+                vec![
+                    Section {
+                        title: "INSTALLER",
+                        rows: installer_rows,
+                    },
+                    Section {
+                        title: "PREVIEW",
+                        rows: step_rows,
+                    },
+                    Section {
+                        title: "WARNINGS",
+                        rows: warning_rows,
+                    },
+                    Section {
+                        title: "ACTIONS",
+                        rows: vec![
+                            Row::action("browse", "choose install folder", "install_pick_target"),
+                            Row::action("preview", "refresh preview", "install_refresh"),
+                            Row::action("install", install_label, "install_run"),
+                            Row::action(
+                                "cleanup",
+                                "clean up interrupted install",
+                                "install_cleanup",
+                            ),
+                        ],
+                    },
+                ]
+            }
+            View::Import => {
+                let editing_target = matches!(
+                    &self.input,
+                    InputTarget::Field(f) if f == "import:target"
+                );
+                let target_shown = if editing_target {
+                    cursor_text(&self.edit_buffer, self.input_cursor)
+                } else if self.import_target.trim().is_empty() {
+                    "(choose an empty or new folder)".into()
+                } else {
+                    self.import_target.clone()
+                };
+                let source_shown = if self.import_source.trim().is_empty() {
+                    "(choose a server folder or ZIP archive)".into()
+                } else {
+                    self.import_source.clone()
+                };
+                let plan = self.import_plan.as_ref();
+                let mut import_rows = vec![
+                    Row::plain("Source", source_shown),
+                    Row::action("Destination", target_shown, "import_target"),
+                ];
+                if let Some(p) = plan {
+                    import_rows.push(Row::plain(
+                        "Type",
+                        if p.is_archive {
+                            "ZIP archive"
+                        } else {
+                            "server folder"
+                        },
+                    ));
+                    import_rows.push(Row::plain("Software", p.software.clone()));
+                    import_rows.push(Row::plain(
+                        "Minecraft",
+                        p.mc_version.clone().unwrap_or_else(|| "unknown".into()),
+                    ));
+                    let java = match p.java_required {
+                        Some(required) => match p.java_detected {
+                            Some(det) if det >= required => {
+                                format!("needs {} · found {} (ok)", required, det)
+                            }
+                            Some(det) => {
+                                format!("needs {} · found {} (too old)", required, det)
+                            }
+                            None => format!(
+                                "needs {} · not detected from {}",
+                                required,
+                                self.cfg().java
+                            ),
+                        },
+                        None => "version unknown".into(),
+                    };
+                    import_rows.push(Row::plain("Java", java));
+                    import_rows.push(Row::plain("Mods", p.mods.to_string()));
+                    import_rows.push(Row::plain("Plugins", p.plugins.to_string()));
+                    import_rows.push(Row::plain(
+                        "Size",
+                        format!(
+                            "{} file(s) · {}",
+                            p.total_files,
+                            backups::human_size(p.total_bytes)
+                        ),
+                    ));
+                }
+                let dim_rows: Vec<Row> = match plan {
+                    Some(p) => p
+                        .dimensions
+                        .iter()
+                        .map(|d| {
+                            Row::plain(
+                                d.name.clone(),
+                                if d.exists {
+                                    format!(
+                                        "{} · {} file(s)",
+                                        backups::human_size(d.bytes),
+                                        d.files
+                                    )
+                                } else {
+                                    "not present".into()
+                                },
+                            )
+                        })
+                        .collect(),
+                    None => vec![Row::plain("", "no source scanned yet")],
+                };
+                let missing_rows: Vec<Row> = match plan {
+                    Some(p) if p.missing.is_empty() => vec![Row::plain("", "none")],
+                    Some(p) => p
+                        .missing
+                        .iter()
+                        .map(|m| Row::plain("missing", m.clone()))
+                        .collect(),
+                    None => vec![Row::plain("", "none")],
+                };
+                let mut warning_rows: Vec<Row> = Vec::new();
+                if let Some(err) = &self.import_error {
+                    warning_rows.push(Row::plain("error", err.clone()));
+                }
+                if let Some(p) = plan {
+                    for b in &p.blocking {
+                        warning_rows.push(Row::plain("blocked", b.clone()));
+                    }
+                    for w in &p.warnings {
+                        warning_rows.push(Row::plain("warning", w.clone()));
+                    }
+                }
+                if warning_rows.is_empty() {
+                    warning_rows.push(Row::plain("", "none"));
+                }
+                let import_label = match plan {
+                    Some(p) if p.can_import => "import copy",
+                    Some(_) => "fix issues to import",
+                    None => "import copy",
+                };
+                vec![
+                    Section {
+                        title: "IMPORT",
+                        rows: import_rows,
+                    },
+                    Section {
+                        title: "DIMENSIONS",
+                        rows: dim_rows,
+                    },
+                    Section {
+                        title: "MISSING FILES",
+                        rows: missing_rows,
+                    },
+                    Section {
+                        title: "WARNINGS",
+                        rows: warning_rows,
+                    },
+                    Section {
+                        title: "ACTIONS",
+                        rows: vec![
+                            Row::action("folder", "choose server folder", "import_pick_folder"),
+                            Row::action("archive", "choose ZIP archive", "import_pick_zip"),
+                            Row::action(
+                                "browse",
+                                "choose destination folder",
+                                "import_pick_target",
+                            ),
+                            Row::action("preview", "refresh preview", "import_refresh"),
+                            Row::action("import", import_label, "import_run"),
+                        ],
+                    },
+                ]
+            }
+            View::Updates => {
+                let mut status_rows: Vec<Row> = Vec::new();
+                if self.srv_update_checking {
+                    status_rows.push(Row::plain(
+                        "checking",
+                        "contacting software and mod sources…",
+                    ));
+                }
+                if let Some(plan) = &self.srv_update_plan {
+                    status_rows.push(Row::plain(
+                        "checked",
+                        if plan.checked.is_empty() {
+                            "just now".into()
+                        } else {
+                            plan.checked.clone()
+                        },
+                    ));
+                    status_rows.push(Row::plain("software", plan.server.software.clone()));
+                    status_rows.push(Row::plain("installed", plan.server.installed.clone()));
+                    status_rows.push(Row::plain(
+                        "latest",
+                        if plan.server.latest.is_empty() {
+                            "unknown".into()
+                        } else {
+                            plan.server.latest.clone()
+                        },
+                    ));
+                    status_rows.push(Row::plain("status", plan.server.status.clone()));
+                    if !plan.server.note.is_empty() {
+                        status_rows.push(Row::plain("note", plan.server.note.clone()));
+                    }
+                } else if !self.srv_update_checking {
+                    status_rows.push(Row::plain(
+                        "",
+                        "no update check yet — run check to compare with official sources",
+                    ));
+                }
+                if !self.srv_update_status.is_empty() {
+                    status_rows.push(Row::plain("last action", self.srv_update_status.clone()));
+                }
+                if status_rows.is_empty() {
+                    status_rows.push(Row::plain("status", "checking for updates…"));
+                }
+
+                let change_rows: Vec<Row> = match &self.srv_update_plan {
+                    Some(plan) if !plan.changes.is_empty() => plan
+                        .changes
+                        .iter()
+                        .map(|change| {
+                            let mut value = format!(
+                                "{} → {} · {}",
+                                change.from_version, change.to_version, change.target
+                            );
+                            if let Some(old) = &change.remove {
+                                value.push_str(&format!(" (removes {})", old));
+                            }
+                            Row::plain(format!("{} · {}", change.kind, change.label), value)
+                        })
+                        .collect(),
+                    Some(_) => vec![Row::plain("", "no file changes needed")],
+                    None => vec![Row::plain("", "check for updates first")],
+                };
+
+                let error_rows: Vec<Row> = match &self.srv_update_plan {
+                    Some(plan) if !plan.errors.is_empty() => plan
+                        .errors
+                        .iter()
+                        .map(|e| Row::plain("error", e.clone()))
+                        .collect(),
+                    _ => vec![Row::plain("", "none")],
+                };
+
+                let mod_rows: Vec<Row> = match &self.srv_update_plan {
+                    Some(plan) if !plan.mods.is_empty() => plan
+                        .mods
+                        .iter()
+                        .map(|m| {
+                            let latest = m.latest.clone().unwrap_or_else(|| "?".into());
+                            Row::plain(
+                                m.name.clone(),
+                                format!("{} → {} · {} · {}", m.installed, latest, m.status, m.file),
+                            )
+                        })
+                        .collect(),
+                    Some(_) => vec![Row::plain("", "no mods found")],
+                    None => vec![Row::plain("", "check to inspect installed mods")],
+                };
+
+                let backup_rows: Vec<Row> = if self.srv_update_backups.is_empty() {
+                    vec![Row::plain("", "no update backups yet")]
+                } else {
+                    self.srv_update_backups
+                        .iter()
+                        .map(|b| {
+                            Row::action(
+                                "rollback",
+                                format!("{} · {} change(s) · {}", b.name, b.changed, b.created),
+                                &format!("srv_update_rollback:{}", b.name),
+                            )
+                        })
+                        .collect()
+                };
+
+                let mut action_rows = vec![
+                    Row::action("check", "check for updates", "srv_update_check"),
+                    Row::action("test", "test update on a copy", "srv_update_test"),
+                    Row::action("apply", "apply update (backup first)", "srv_update_apply"),
+                ];
+                if self.srv_update_backups.is_empty() {
+                    action_rows.push(Row::plain(
+                        "rollback",
+                        "apply an update first to create a rollback point",
+                    ));
+                }
+                vec![
+                    Section {
+                        title: "STATUS",
+                        rows: status_rows,
+                    },
+                    Section {
+                        title: "PLANNED CHANGES",
+                        rows: change_rows,
+                    },
+                    Section {
+                        title: "MODS",
+                        rows: mod_rows,
+                    },
+                    Section {
+                        title: "ISSUES",
+                        rows: error_rows,
+                    },
+                    Section {
+                        title: "UPDATE BACKUPS",
+                        rows: backup_rows,
+                    },
+                    Section {
+                        title: "ACTIONS",
+                        rows: action_rows,
+                    },
+                ]
+            }
+            View::Maintenance => {
+                let now = schedule::now_secs();
+                let mut schedule_rows: Vec<Row> = Vec::new();
+                for kind in schedule::Kind::ALL {
+                    let task = self.schedule.task(kind);
+                    schedule_rows.push(Row::dropdown(
+                        kind.label(),
+                        schedule::format_interval(task.every_minutes, task.enabled),
+                        &format!("sched_interval:{}", kind.id()),
+                    ));
+                    let next = if task.enabled && task.next_run > 0 {
+                        format!(
+                            "{} ({})",
+                            schedule::format_in(task.next_run.saturating_sub(now)),
+                            schedule::format_time(task.next_run)
+                        )
+                    } else {
+                        "paused".into()
+                    };
+                    schedule_rows.push(Row::plain(format!("{} · next", kind.label()), next));
+                    let last = if task.last_run == 0 {
+                        if task.last_status.is_empty() {
+                            "never".into()
+                        } else {
+                            format!("{} · {}", task.last_status, task.last_result)
+                        }
+                    } else {
+                        format!(
+                            "{} · {} · {}",
+                            schedule::format_epoch(task.last_run),
+                            task.last_status,
+                            task.last_result
+                        )
+                    };
+                    schedule_rows.push(Row::plain(format!("{} · last", kind.label()), last));
+                }
+                schedule_rows.push(Row::dropdown(
+                    "restart warning",
+                    schedule::warn_label(self.schedule.restarts.warn_seconds),
+                    "sched_warn",
+                ));
+                schedule_rows.push(Row::dropdown(
+                    "players online",
+                    schedule::policy_label(self.schedule.policy, self.schedule.defer_minutes),
+                    "sched_policy",
+                ));
+                let next_summary = match self.schedule.next_task() {
+                    Some((kind, at)) => format!(
+                        "{} {} ({})",
+                        kind.label(),
+                        schedule::format_in(at.saturating_sub(now)),
+                        schedule::format_time(at)
+                    ),
+                    None => "nothing scheduled".into(),
+                };
+                schedule_rows.push(Row::plain("next task", next_summary));
+                let pause_row = if self.schedule.any_enabled() {
+                    Row::action("pause", "pause all maintenance", "sched_pause")
+                } else {
+                    Row::action("resume", "resume all maintenance", "sched_resume")
+                };
+                vec![
+                    Section {
+                        title: "SCHEDULE",
+                        rows: schedule_rows,
+                    },
+                    Section {
+                        title: "ACTIONS",
+                        rows: vec![
+                            Row::action("backup", "run backup now", "sched_run:backup"),
+                            Row::action("restart", "run restart now", "sched_run:restart"),
+                            Row::action("cleanup", "run cleanup now", "sched_run:cleanup"),
+                            pause_row,
+                            Row::action("reload", "reload schedule", "sched_reload"),
+                        ],
+                    },
+                ]
+            }
             View::Settings => {
                 let profile_rows = {
                     let (active, names): (String, Vec<String>) = {
@@ -1778,6 +2511,31 @@ impl App {
                 }
             }
             Some("settings_view") => self.goto(View::Settings),
+            Some("install_software") => {
+                let options: Vec<String> =
+                    install::SOFTWARE.iter().map(|s| s.to_string()).collect();
+                let current = self.install_software.name();
+                self.open_dropdown(
+                    options.clone(),
+                    options.iter().position(|o| o == current).unwrap_or(0),
+                    DropKind::Software,
+                );
+            }
+            Some("install_version") => {
+                self.edit_buffer = self.install_version.clone();
+                self.input_cursor = None;
+                self.input = InputTarget::Field("install:version".into());
+            }
+            Some("install_target") => {
+                self.edit_buffer = self.install_target.clone();
+                self.input_cursor = None;
+                self.input = InputTarget::Field("install:target".into());
+            }
+            Some("import_target") => {
+                self.edit_buffer = self.import_target.clone();
+                self.input_cursor = None;
+                self.input = InputTarget::Field("import:target".into());
+            }
             Some("advanced_toggle") => {
                 // A switch, not a popup: toggle inline so all rows stay visible.
                 self.show_advanced = !self.show_advanced;
@@ -1926,6 +2684,62 @@ impl App {
                 }
                 self.notify(format!("{}  {}", key, choice));
             }
+            DropKind::Software => {
+                if let Some(software) = Software::parse(&choice) {
+                    self.install_software = software;
+                }
+                self.refresh_install_plan();
+                self.notify(format!("software  {}", self.install_software.name()));
+            }
+            DropKind::ScheduleInterval(kind) => {
+                if let Some((enabled, minutes)) = schedule::parse_interval(&choice) {
+                    let now = schedule::now_secs();
+                    self.update_schedule(|s| {
+                        let task = s.task_mut(kind);
+                        task.enabled = enabled;
+                        task.warned = false;
+                        if enabled {
+                            if minutes > 0 {
+                                task.every_minutes = minutes;
+                            }
+                            task.next_run = now + task.every_minutes.max(1) * 60;
+                        } else {
+                            task.next_run = 0;
+                        }
+                    });
+                    self.notify(format!(
+                        "{}  {}",
+                        kind.label().to_lowercase(),
+                        schedule::format_interval(minutes, enabled)
+                    ));
+                }
+            }
+            DropKind::ScheduleWarn => {
+                if let Some(seconds) = parse_warn_option(&choice) {
+                    self.update_schedule(|s| {
+                        s.restarts.warn_seconds = seconds;
+                        s.restarts.warned = false;
+                    });
+                    self.notify(format!(
+                        "restart warning  {}",
+                        schedule::warn_label(seconds)
+                    ));
+                }
+            }
+            DropKind::SchedulePolicy => {
+                if let Some((policy, minutes)) = parse_policy_option(&choice) {
+                    self.update_schedule(|s| {
+                        s.policy = policy;
+                        if policy == OnlinePolicy::Defer {
+                            s.defer_minutes = minutes;
+                        }
+                    });
+                    self.notify(format!(
+                        "online policy  {}",
+                        schedule::policy_label(policy, minutes)
+                    ));
+                }
+            }
             DropKind::None => {}
         }
         self.dirty = true;
@@ -2004,6 +2818,148 @@ impl App {
             }
             "console" => self.goto(View::Console),
             "scan" => self.refresh_agents(),
+            "crash_analyze" => {
+                let findings = crash::analyze(&self.cfg());
+                self.crash_findings = findings;
+                self.notify(format!(
+                    "crash analysis  {} finding(s)",
+                    self.crash_findings.len()
+                ));
+            }
+            "crash_export" => {
+                let findings = crash::analyze(&self.cfg());
+                self.crash_findings = findings;
+                let result = crash::export_report(&self.cfg());
+                match result {
+                    Ok((path, count)) => self.notify(format!(
+                        "diagnostic report saved ({} finding(s)) · {}",
+                        count,
+                        path.display()
+                    )),
+                    Err(e) => self.notify(format!("error: {}", e)),
+                }
+            }
+            "world_scan" => {
+                let report = world::inspect(&self.cfg());
+                self.world_report = Some(report);
+                self.notify("world scanned");
+            }
+            "chunky_start" => self.spawn_work(|cfg| core::send_console(cfg, "chunky start")),
+            "chunky_cancel" => self.spawn_work(|cfg| core::send_console(cfg, "chunky cancel")),
+            "install_pick_target" => self.choose_install_target(),
+            "install_refresh" => {
+                self.refresh_install_plan();
+                self.notify("install preview refreshed");
+            }
+            "install_run" => {
+                if let Some(plan) = self.install_plan.clone() {
+                    if plan.can_install {
+                        self.confirm = Some((
+                            format!(
+                                "Download and install {} {} into {}?",
+                                plan.software.name(),
+                                plan.mc_version,
+                                plan.target
+                            ),
+                            "install_confirm".into(),
+                        ));
+                        self.dirty = true;
+                    } else {
+                        self.notify("fix the warnings before installing");
+                    }
+                } else {
+                    self.notify("enter a version and install folder first");
+                }
+            }
+            "install_cleanup" => {
+                if self.install_target.trim().is_empty() {
+                    self.notify("choose an install folder first");
+                } else {
+                    let result = install::cleanup_partial(&self.install_target);
+                    match result {
+                        Ok(msg) => {
+                            self.refresh_install_plan();
+                            self.notify(msg);
+                        }
+                        Err(e) => self.notify(format!("error: {}", e)),
+                    }
+                }
+            }
+            "import_pick_folder" => self.choose_import_source(false),
+            "import_pick_zip" => self.choose_import_source(true),
+            "import_pick_target" => self.choose_import_target(),
+            "import_refresh" => {
+                self.refresh_import_plan();
+                self.notify("import preview refreshed");
+            }
+            "import_run" => {
+                if let Some(plan) = self.import_plan.clone() {
+                    if plan.can_import {
+                        self.confirm = Some((
+                            format!(
+                                "Import {} files from {} into {}? The source is not modified.",
+                                plan.total_files, plan.source, plan.target
+                            ),
+                            "import_confirm".into(),
+                        ));
+                        self.dirty = true;
+                    } else {
+                        self.notify("fix the blocking issues before importing");
+                    }
+                } else {
+                    self.notify("choose a source and destination first");
+                }
+            }
+            "srv_update_check" => self.start_srv_update_check(),
+            "srv_update_test" => self.start_srv_update_test(),
+            "srv_update_apply" => {
+                if let Some(plan) = self.srv_update_plan.clone() {
+                    if plan.has_changes() {
+                        if !core::find_server_processes(&self.cfg()).is_empty() {
+                            self.notify("stop the server first");
+                        } else {
+                            self.confirm = Some((
+                                format!(
+                                    "Apply {} update change(s)? A backup is created first and the update is tested on a copy.",
+                                    plan.changes.len()
+                                ),
+                                "srv_update_apply_confirm".into(),
+                            ));
+                            self.dirty = true;
+                        }
+                    } else {
+                        self.notify("no updates available to apply");
+                    }
+                } else {
+                    self.notify("check for updates first");
+                }
+            }
+            "sched_warn" => {
+                let options = schedule_warn_options();
+                let current = schedule::warn_label(self.schedule.restarts.warn_seconds);
+                let index = options.iter().position(|o| o == &current).unwrap_or(0);
+                self.open_dropdown(options, index, DropKind::ScheduleWarn);
+            }
+            "sched_policy" => {
+                let options = schedule_policy_options();
+                let current =
+                    schedule::policy_label(self.schedule.policy, self.schedule.defer_minutes);
+                let index = options.iter().position(|o| o == &current).unwrap_or(0);
+                self.open_dropdown(options, index, DropKind::SchedulePolicy);
+            }
+            "sched_pause" => {
+                self.update_schedule(|s| s.pause_all());
+                self.notify("scheduled maintenance paused");
+            }
+            "sched_resume" => {
+                self.update_schedule(|s| s.resume_all());
+                self.notify("scheduled maintenance resumed");
+            }
+            "sched_reload" => {
+                let cfg = self.cfg().clone();
+                self.schedule = schedule::load(&cfg);
+                self.notify("schedule reloaded");
+            }
             "autodetect" => {
                 let detected = Config::default().server_dir;
                 let (props, doctor) = {
@@ -2097,6 +3053,35 @@ impl App {
             "mod_unmark" => {
                 self.mod_marks.clear();
                 self.dirty = true;
+            }
+            _ if id.starts_with("sched_interval:") => {
+                if let Some(kind) = schedule::Kind::parse(id.trim_start_matches("sched_interval:"))
+                {
+                    let options = schedule_interval_options();
+                    let current = schedule::format_interval(
+                        self.schedule.task(kind).every_minutes,
+                        self.schedule.task(kind).enabled,
+                    );
+                    let index = options.iter().position(|o| o == &current).unwrap_or(0);
+                    self.open_dropdown(options, index, DropKind::ScheduleInterval(kind));
+                }
+            }
+            _ if id.starts_with("sched_run:") => {
+                if let Some(kind) = schedule::Kind::parse(id.trim_start_matches("sched_run:")) {
+                    self.spawn_schedule_task(kind);
+                }
+            }
+            _ if id.starts_with("srv_update_rollback:") => {
+                let name = id.trim_start_matches("srv_update_rollback:").to_string();
+                if !core::find_server_processes(&self.cfg()).is_empty() {
+                    self.notify("stop the server first");
+                } else {
+                    self.confirm = Some((
+                        format!("Roll back server files from update backup '{}'?", name),
+                        format!("srv_update_rollback:{}", name),
+                    ));
+                    self.dirty = true;
+                }
             }
             _ if id.starts_with("mod_select:") => {
                 let file = id.trim_start_matches("mod_select:").to_string();
@@ -2253,7 +3238,15 @@ impl App {
             self.dirty = true;
             return;
         }
-        if action == "mod_delete_marked" {
+        if action == "install_confirm" {
+            self.start_install();
+        } else if action == "import_confirm" {
+            self.start_import();
+        } else if action == "srv_update_apply_confirm" {
+            self.start_srv_update_apply();
+        } else if let Some(name) = action.strip_prefix("srv_update_rollback:") {
+            self.start_srv_update_rollback(name.to_string());
+        } else if action == "mod_delete_marked" {
             let files: Vec<String> = self.marked_mods().iter().map(|m| m.file.clone()).collect();
             let mut errors = Vec::new();
             for file in &files {
@@ -2321,7 +3314,21 @@ impl App {
     }
 
     fn commit_field(&mut self, field: String, value: String) {
-        if let Some(key) = field.strip_prefix("prop:") {
+        if let Some(rest) = field.strip_prefix("install:") {
+            match rest {
+                "version" => self.install_version = value.clone(),
+                "target" => self.install_target = value.clone(),
+                _ => {}
+            }
+            self.refresh_install_plan();
+            self.notify(format!("install {}  {}", rest, fit(value, 40)));
+        } else if let Some(rest) = field.strip_prefix("import:") {
+            if rest == "target" {
+                self.import_target = value.clone();
+            }
+            self.refresh_import_plan();
+            self.notify(format!("destination  {}", fit(value, 40)));
+        } else if let Some(key) = field.strip_prefix("prop:") {
             let result = { core::set_property(&self.cfg(), key, &value) };
             match result {
                 Ok(_) => {
@@ -2619,6 +3626,10 @@ impl App {
             KeyCode::Char('9') => self.goto(View::Doctor),
             KeyCode::Char('0') => self.goto(View::Settings),
             KeyCode::Char('s') => self.goto(View::Setup),
+            KeyCode::Char('i') => self.goto(View::Install),
+            KeyCode::Char('m') => self.goto(View::Import),
+            KeyCode::Char('u') => self.goto(View::Updates),
+            KeyCode::Char('t') => self.goto(View::Maintenance),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-8),
@@ -2641,6 +3652,12 @@ impl App {
             KeyCode::Char('c') if self.view == View::Backups => self.action("backup_new"),
             KeyCode::Char('r') if self.view == View::Agents => self.action("scan"),
             KeyCode::Char('r') if self.view == View::Doctor => self.action("doctor_rerun"),
+            KeyCode::Char('r') if self.view == View::Crash => self.action("crash_analyze"),
+            KeyCode::Char('r') if self.view == View::World => self.action("world_scan"),
+            KeyCode::Char('r') if self.view == View::Install => self.action("install_refresh"),
+            KeyCode::Char('r') if self.view == View::Import => self.action("import_refresh"),
+            KeyCode::Char('r') if self.view == View::Updates => self.action("srv_update_check"),
+            KeyCode::Char('r') if self.view == View::Maintenance => self.action("sched_reload"),
             KeyCode::Char('r') if self.view == View::Mods => self.action("mod_rescan"),
             KeyCode::Char('e') if self.view == View::Mods => self.action("mod_toggle"),
             KeyCode::Char('d') if self.view == View::Mods => self.action("mod_delete"),
@@ -2648,6 +3665,8 @@ impl App {
                 self.mark_mod(self.list_selected, false)
             }
             KeyCode::Char('/') if self.view == View::Mods => self.action("mod_search"),
+            KeyCode::Char('c') if self.view != View::Backups => self.goto(View::Crash),
+            KeyCode::Char('w') => self.goto(View::World),
             _ => {}
         }
     }
@@ -2699,6 +3718,298 @@ impl App {
         self.dirty = true;
     }
 
+    // ---------- server installer / world import ----------
+
+    fn refresh_install_plan(&mut self) {
+        let cfg = self.cfg().clone();
+        self.install_plan = Some(install::plan(
+            &cfg,
+            self.install_software,
+            &self.install_version,
+            &self.install_target,
+        ));
+    }
+
+    fn refresh_import_plan(&mut self) {
+        if self.import_source.trim().is_empty() {
+            self.import_plan = None;
+            self.import_error = None;
+            return;
+        }
+        let cfg = self.cfg().clone();
+        match import::plan(&cfg, &self.import_source, &self.import_target) {
+            Ok(plan) => {
+                self.import_plan = Some(plan);
+                self.import_error = None;
+            }
+            Err(e) => {
+                self.import_plan = None;
+                self.import_error = Some(e);
+            }
+        }
+    }
+
+    fn choose_install_target(&mut self) {
+        let start = if self.install_target.trim().is_empty() {
+            dirs::home_dir().unwrap_or_default()
+        } else {
+            let p = crate::config::expand_home(self.install_target.trim());
+            if p.is_dir() {
+                p
+            } else {
+                p.parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
+            }
+        };
+        match dialog::pick_folder("Choose install folder", &start) {
+            Ok(Some(path)) => {
+                self.install_target = path.to_string_lossy().into_owned();
+                self.refresh_install_plan();
+                self.notify(format!("install folder  {}", self.install_target));
+            }
+            Ok(None) => {}
+            Err(e) => self.notify(format!("error: {}", e)),
+        }
+        self.dirty = true;
+    }
+
+    fn choose_import_source(&mut self, archive: bool) {
+        let start = if self.import_source.trim().is_empty() {
+            dirs::home_dir().unwrap_or_default()
+        } else {
+            let p = crate::config::expand_home(self.import_source.trim());
+            if p.is_dir() {
+                p
+            } else {
+                p.parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
+            }
+        };
+        let picked = if archive {
+            let filter = FileFilter {
+                name: "ZIP archive",
+                extensions: &["zip"],
+            };
+            dialog::pick_file("Choose server ZIP archive", &start, Some(&filter))
+        } else {
+            dialog::pick_folder("Choose server folder to import", &start)
+        };
+        match picked {
+            Ok(Some(path)) => {
+                self.import_source = path.to_string_lossy().into_owned();
+                self.refresh_import_plan();
+                self.notify(format!("import source  {}", self.import_source));
+            }
+            Ok(None) => {}
+            Err(e) => self.notify(format!("error: {}", e)),
+        }
+        self.dirty = true;
+    }
+
+    fn choose_import_target(&mut self) {
+        let start = if self.import_target.trim().is_empty() {
+            dirs::home_dir().unwrap_or_default()
+        } else {
+            let p = crate::config::expand_home(self.import_target.trim());
+            if p.is_dir() {
+                p
+            } else {
+                p.parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
+            }
+        };
+        match dialog::pick_folder("Choose import destination", &start) {
+            Ok(Some(path)) => {
+                self.import_target = path.to_string_lossy().into_owned();
+                self.refresh_import_plan();
+                self.notify(format!("destination  {}", self.import_target));
+            }
+            Ok(None) => {}
+            Err(e) => self.notify(format!("error: {}", e)),
+        }
+        self.dirty = true;
+    }
+
+    fn start_install(&mut self) {
+        let Some(plan) = self.install_plan.clone() else {
+            self.notify("enter a version and install folder first");
+            return;
+        };
+        if !plan.can_install {
+            self.notify("fix the warnings before installing");
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        let software = plan.software;
+        let version = plan.mc_version.clone();
+        let target = plan.target.clone();
+        let toast = format!("installing {} {}…", software.name(), version);
+        thread::spawn(move || {
+            let installed = {
+                let guard = cfg.read().unwrap_or_else(|e| e.into_inner());
+                install::execute(&guard, software, &version, &target)
+            };
+            let result = installed.and_then(|msg| {
+                let mut guard = cfg.write().unwrap_or_else(|e| e.into_inner());
+                let base = format!("{}-{}", software.name().to_ascii_lowercase(), version);
+                let profile = guard.add_profile_for(&base, &target);
+                guard.save().map_err(|e| format!("save profile: {}", e))?;
+                Ok(format!("{} - profile {} selected", msg, profile))
+            });
+            let _ = tx.send(Msg::ProfileReady(result));
+        });
+        self.notify(toast);
+    }
+
+    fn start_import(&mut self) {
+        let Some(plan) = self.import_plan.clone() else {
+            self.notify("choose a source and destination first");
+            return;
+        };
+        if !plan.can_import {
+            self.notify("fix the blocking issues before importing");
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        let source = plan.source.clone();
+        let target = plan.target.clone();
+        let base = Path::new(&source)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "imported".into());
+        thread::spawn(move || {
+            let copied = {
+                let guard = cfg.read().unwrap_or_else(|e| e.into_inner());
+                import::execute(&guard, &source, &target)
+            };
+            let result = copied.and_then(|msg| {
+                let mut guard = cfg.write().unwrap_or_else(|e| e.into_inner());
+                let profile = guard.add_profile_for(&base, &target);
+                guard.save().map_err(|e| format!("save profile: {}", e))?;
+                Ok(format!("{} - profile {} selected", msg, profile))
+            });
+            let _ = tx.send(Msg::ProfileReady(result));
+        });
+        self.notify("importing… copying files in background");
+    }
+
+    // ---------- server updates / scheduled maintenance ----------
+
+    fn refresh_srv_update_backups(&mut self) {
+        let cfg = self.cfg().clone();
+        self.srv_update_backups = server_update::list_update_backups(&cfg);
+    }
+
+    fn start_srv_update_check(&mut self) {
+        if self.srv_update_checking {
+            return;
+        }
+        self.srv_update_checking = true;
+        self.srv_update_status.clear();
+        let cfg = self.cfg().clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let plan = server_update::check(&cfg);
+            let _ = tx.send(Msg::SrvUpdatePlan(Box::new(plan)));
+        });
+        self.notify("checking server and mod updates…");
+    }
+
+    fn start_srv_update_test(&mut self) {
+        let Some(plan) = self.srv_update_plan.clone() else {
+            self.notify("check for updates first");
+            return;
+        };
+        if !plan.has_changes() {
+            self.notify("no updates available to test");
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let r = {
+                let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+                server_update::test_on_copy(&g, &plan)
+            };
+            let _ = tx.send(Msg::SrvUpdateDone(r));
+        });
+        self.notify("testing update on a copy…");
+    }
+
+    fn start_srv_update_apply(&mut self) {
+        let Some(plan) = self.srv_update_plan.clone() else {
+            self.notify("check for updates first");
+            return;
+        };
+        if !plan.has_changes() {
+            self.notify("no updates available to apply");
+            return;
+        }
+        if !core::find_server_processes(&self.cfg()).is_empty() {
+            self.notify("stop the server first");
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let r = {
+                let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+                server_update::apply(&g, &plan)
+            };
+            let _ = tx.send(Msg::SrvUpdateDone(r));
+        });
+        self.notify("backing up and applying update…");
+    }
+
+    fn start_srv_update_rollback(&mut self, name: String) {
+        if !core::find_server_processes(&self.cfg()).is_empty() {
+            self.notify("stop the server first");
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let r = {
+                let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+                server_update::rollback(&g, &name)
+            };
+            let _ = tx.send(Msg::SrvUpdateDone(r));
+        });
+        self.notify("rolling back update…");
+    }
+
+    fn update_schedule(&mut self, change: impl FnOnce(&mut schedule::ServerSchedule)) {
+        let cfg = self.cfg().clone();
+        schedule::update_active(&cfg, &mut self.schedule, change);
+    }
+
+    fn spawn_schedule_task(&mut self, kind: schedule::Kind) {
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = {
+                let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+                schedule::run_now(&g, kind)
+            };
+            let updated = {
+                let g = cfg.read().unwrap_or_else(|e| e.into_inner());
+                schedule::load(&g)
+            };
+            let msg = match result {
+                Ok(m) => m,
+                Err(e) => format!("error: {}", e),
+            };
+            let _ = tx.send(Msg::Schedule(Box::new(updated), Some(msg)));
+        });
+        self.notify(format!("running scheduled {}…", kind.id()));
+    }
+
     // ---------- server profiles ----------
 
     /// Re-read everything that depends on the server folder after a switch.
@@ -2720,6 +4031,14 @@ impl App {
         self.snapshot.mod_count = 0;
         self.console_lines.clear();
         self.log_lines.clear();
+        self.crash_findings.clear();
+        self.world_report = None;
+        self.srv_update_plan = None;
+        self.srv_update_checking = false;
+        self.srv_update_status.clear();
+        self.srv_update_backups.clear();
+        let cfg = self.cfg().clone();
+        self.schedule = schedule::load(&cfg);
         self.list_selected = 0;
         self.list_scroll = 0;
         self.starting_since = None;
@@ -3362,6 +4681,75 @@ impl App {
                     }
                     self.dirty = true;
                 }
+                Msg::ProfileReady(result) => {
+                    match result {
+                        Ok(msg) => {
+                            self.after_profile_switch();
+                            self.notify(msg);
+                        }
+                        Err(e) => self.notify(format!("error: {}", e)),
+                    }
+                    if self.view == View::Install {
+                        self.refresh_install_plan();
+                    }
+                    if self.view == View::Import {
+                        self.refresh_import_plan();
+                    }
+                    self.dirty = true;
+                }
+                Msg::SrvUpdatePlan(plan) => {
+                    self.srv_update_checking = false;
+                    let summary = if plan.errors.is_empty() {
+                        if plan.has_changes() {
+                            format!(
+                                "update check  {} change(s): {} software, {} mod(s)",
+                                plan.changes.len(),
+                                plan.software_changes(),
+                                plan.mod_changes()
+                            )
+                        } else if plan.server.status.is_empty() {
+                            "update check complete".to_string()
+                        } else {
+                            format!("update check  {}", plan.server.status)
+                        }
+                    } else {
+                        format!("update check finished with {} issue(s)", plan.errors.len())
+                    };
+                    self.srv_update_plan = Some(*plan);
+                    self.srv_update_status = summary.clone();
+                    self.refresh_srv_update_backups();
+                    if self.view == View::Updates {
+                        self.refresh_mods();
+                    }
+                    self.notify(summary);
+                    self.dirty = true;
+                }
+                Msg::SrvUpdateDone(result) => {
+                    match result {
+                        Ok(msg) => {
+                            let applied =
+                                msg.starts_with("updated") || msg.starts_with("rolled back");
+                            self.srv_update_status = msg.clone();
+                            if applied {
+                                self.srv_update_plan = None;
+                            }
+                            self.refresh_srv_update_backups();
+                            self.notify(msg);
+                        }
+                        Err(e) => {
+                            self.srv_update_status = format!("error: {}", e);
+                            self.notify(format!("error: {}", e));
+                        }
+                    }
+                    self.dirty = true;
+                }
+                Msg::Schedule(schedule, message) => {
+                    self.schedule = *schedule;
+                    if let Some(msg) = message {
+                        self.notify(msg);
+                    }
+                    self.dirty = true;
+                }
                 Msg::Notify(text) => {
                     if text.starts_with("error:") {
                         self.starting_since = None;
@@ -3440,6 +4828,74 @@ fn field_value(cfg: &Config, field: &str) -> String {
         "ui_theme" => cfg.ui_theme.clone(),
         "ui_icons" => cfg.ui_icons.clone(),
         _ => String::new(),
+    }
+}
+
+fn schedule_interval_options() -> Vec<String> {
+    [
+        "off",
+        "every 15 min",
+        "every 30 min",
+        "every 1 h",
+        "every 6 h",
+        "every 12 h",
+        "every day",
+        "every 3 days",
+        "every 7 days",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn schedule_warn_options() -> Vec<String> {
+    [
+        "no warning",
+        "1 min before",
+        "2 min before",
+        "5 min before",
+        "10 min before",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn parse_warn_option(label: &str) -> Option<u64> {
+    match label.trim() {
+        "no warning" => Some(0),
+        other => {
+            let number: u64 = other.split_whitespace().next()?.parse().ok()?;
+            Some(number * 60)
+        }
+    }
+}
+
+fn schedule_policy_options() -> Vec<String> {
+    [
+        "defer 5 min",
+        "defer 10 min",
+        "defer 30 min",
+        "skip",
+        "run anyway",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn parse_policy_option(label: &str) -> Option<(OnlinePolicy, u64)> {
+    match label.trim() {
+        "skip" => Some((OnlinePolicy::Skip, 0)),
+        "run anyway" => Some((OnlinePolicy::Run, 0)),
+        other => {
+            let minutes: u64 = other
+                .strip_prefix("defer ")?
+                .trim_end_matches(" min")
+                .parse()
+                .ok()?;
+            Some((OnlinePolicy::Defer, minutes.max(1)))
+        }
     }
 }
 
@@ -3639,6 +5095,24 @@ fn worker_loop(cfg: Arc<RwLock<Config>>, tx: Sender<Msg>) {
 pub fn run(mut app: App, mut terminal: Term) -> std::io::Result<()> {
     update::cleanup_leftovers();
     app.check_updates(false);
+    {
+        let tick_cfg = app.cfg.clone();
+        let tick_tx = app.tx.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                let (message, updated) = {
+                    let guard = tick_cfg.read().unwrap_or_else(|e| e.into_inner());
+                    let message = schedule::tick(&guard);
+                    let updated = message.as_ref().map(|_| schedule::load(&guard));
+                    (message, updated)
+                };
+                if let Some(schedule) = updated {
+                    let _ = tick_tx.send(Msg::Schedule(Box::new(schedule), message));
+                }
+            }
+        });
+    }
     while app.running {
         // Expire the toast even when nothing else triggers a repaint.
         if !app.toast.is_empty() && app.toast_at.elapsed() >= Duration::from_secs(4) {
@@ -3786,6 +5260,12 @@ fn render(f: &mut Frame, app: &mut App) {
         View::Mods => render_mods(f, app, body[1], &c),
         View::Props => render_props(f, app, body[1], &c),
         View::Doctor => render_doctor(f, app, body[1], &c),
+        View::Crash => render_crash(f, app, body[1], &c),
+        View::World => render_world(f, app, body[1], &c),
+        View::Install => render_install(f, app, body[1], &c),
+        View::Import => render_import(f, app, body[1], &c),
+        View::Updates => render_updates(f, app, body[1], &c),
+        View::Maintenance => render_maintenance(f, app, body[1], &c),
         View::Settings => render_settings(f, app, body[1], &c),
         View::Setup => render_setup(f, app, body[1], &c),
     }
@@ -3926,7 +5406,16 @@ fn render_header(f: &mut Frame, app: &App, area: Rect, c: &Colors) {
 fn nav_group(view: View) -> &'static str {
     match view {
         View::Dash | View::Console | View::Players | View::Agents | View::Logs => "main",
-        View::Backups | View::Mods | View::Props | View::Doctor => "server",
+        View::Backups
+        | View::Mods
+        | View::Props
+        | View::Doctor
+        | View::Crash
+        | View::World
+        | View::Install
+        | View::Import
+        | View::Updates
+        | View::Maintenance => "server",
         View::Settings | View::Setup => "system",
     }
 }
@@ -3973,7 +5462,7 @@ fn render_sidebar(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     );
 
     app.nav_rects.clear();
-    let compact = area.height < 20;
+    let compact = area.height < 26;
     let mut y = area.y + 4;
     let mut last_group = "";
     for (view, label, key) in NAV.iter() {
@@ -4062,6 +5551,12 @@ fn label_to_icon(label: &str) -> &'static str {
         "Mods" => "mods",
         "Properties" => "props",
         "Doctor" => "doctor",
+        "Crash" => "alert",
+        "World" => "database",
+        "Install" => "rocket",
+        "Import" => "folder",
+        "Updates" => "arrow",
+        "Maintenance" => "restart",
         "Settings" => "settings",
         _ => "setup",
     }
@@ -4079,6 +5574,20 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect, c: &Colors) {
             " ↑↓: move · Enter: restore · c: new backup · wheel: scroll · Ctrl+C: quit"
         }
         View::Doctor => " ↑↓: move · Enter/r: rerun checks · wheel: scroll · Ctrl+C: quit",
+        View::Crash => " ↑↓: move · Enter/r: re-analyze · wheel: scroll · Ctrl+C: quit",
+        View::World => " ↑↓: move · Enter/r: rescan · wheel: scroll · Ctrl+C: quit",
+        View::Install => {
+            " ↑↓: move · Enter: edit/browse/install · r: refresh · wheel: scroll · Ctrl+C: quit"
+        }
+        View::Import => {
+            " ↑↓: move · Enter: browse/edit/import · r: refresh · wheel: scroll · Ctrl+C: quit"
+        }
+        View::Updates => {
+            " ↑↓: move · Enter: check/test/apply/rollback · r: check · wheel: scroll · Ctrl+C: quit"
+        }
+        View::Maintenance => {
+            " ↑↓: move · Enter: change/run · r: reload · wheel: scroll · Ctrl+C: quit"
+        }
         View::Setup => " ↑↓: move · Enter: run action · a: autodetect · wheel: scroll",
         View::Mods => " ↑↓: move · e: toggle · d: delete · r: rescan · Ctrl+C: quit",
         View::Logs => " ↑↓: controls · Enter: open · wheel: scroll/pause · Ctrl+C: quit",
@@ -5722,6 +7231,228 @@ fn render_doctor(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     paint_lines(f, app, body, lines);
 }
 
+/// Crash analyzer — pinned header with finding count and the analysis rows.
+fn render_crash(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
+    let confirmed = app
+        .crash_findings
+        .iter()
+        .filter(|f| f.confidence == crash::Confidence::Confirmed)
+        .count();
+    let state = if app.crash_findings.is_empty() {
+        ("no known causes".to_string(), bold(c.success))
+    } else if confirmed > 0 {
+        (
+            format!(
+                "{} confirmed · {} suspected",
+                confirmed,
+                app.crash_findings.len() - confirmed
+            ),
+            bold(c.error),
+        )
+    } else {
+        (
+            format!("{} suspected", app.crash_findings.len()),
+            bold(c.accent),
+        )
+    };
+    let body = page_header(
+        f,
+        area,
+        c,
+        vec![
+            Span::styled(" Crash", bold(c.accent)),
+            Span::styled(format!("   {}", state.0), state.1),
+        ],
+        Some(("r: analyze ".into(), bold(c.muted))),
+    );
+    let sections = app.sections();
+    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
+    app.row_count = index;
+    if app.list_selected >= app.row_count {
+        app.list_selected = app.row_count.saturating_sub(1);
+    }
+    paint_lines(f, app, body, lines);
+}
+
+/// World inspection — pinned header with world size and the report sections.
+fn render_world(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
+    let report = app
+        .world_report
+        .clone()
+        .unwrap_or_else(|| world::inspect(&app.cfg()));
+    let state = if report.world_exists {
+        format!(
+            "{}  ·  {}",
+            report.level,
+            backups::human_size(report.total_bytes)
+        )
+    } else {
+        format!("{} missing", report.level)
+    };
+    let body = page_header(
+        f,
+        area,
+        c,
+        vec![
+            Span::styled(" World", bold(c.accent)),
+            Span::styled(format!("   {}", state), bold(c.foreground)),
+        ],
+        Some(("r: rescan ".into(), bold(c.muted))),
+    );
+    let sections = app.sections();
+    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
+    app.row_count = index;
+    if app.list_selected >= app.row_count {
+        app.list_selected = app.row_count.saturating_sub(1);
+    }
+    paint_lines(f, app, body, lines);
+}
+
+/// Server installer — pinned header with preview state and the form sections.
+fn render_install(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
+    let (state, color) = match app.install_plan.as_ref() {
+        Some(plan) if plan.can_install => ("ready to install".to_string(), bold(c.success)),
+        Some(plan) if plan.resumable => (
+            "interrupted install can be resumed".to_string(),
+            bold(c.accent),
+        ),
+        _ => ("needs attention".to_string(), bold(c.accent)),
+    };
+    let version = if app.install_version.trim().is_empty() {
+        "choose a version".to_string()
+    } else {
+        format!("{} {}", app.install_software.name(), app.install_version)
+    };
+    let body = page_header(
+        f,
+        area,
+        c,
+        vec![
+            Span::styled(" Install", bold(c.accent)),
+            Span::styled(format!("   {}", version), style(c.foreground)),
+            Span::styled(format!("   ·   {}", state), color),
+        ],
+        Some(("r: refresh ".into(), bold(c.muted))),
+    );
+    let sections = app.sections();
+    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
+    app.row_count = index;
+    if app.list_selected >= app.row_count {
+        app.list_selected = app.row_count.saturating_sub(1);
+    }
+    paint_lines(f, app, body, lines);
+}
+
+/// World import — pinned header with import readiness and report sections.
+fn render_import(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
+    let (state, color) = match (&app.import_error, &app.import_plan) {
+        (Some(err), _) => (format!("error: {}", fit(err.clone(), 44)), bold(c.error)),
+        (_, Some(plan)) if plan.can_import => (
+            format!(
+                "ready · {} file(s) · {}",
+                plan.total_files,
+                backups::human_size(plan.total_bytes)
+            ),
+            bold(c.success),
+        ),
+        (_, Some(plan)) => (
+            format!("{} blocking issue(s)", plan.blocking.len()),
+            bold(c.accent),
+        ),
+        _ => ("choose a source".to_string(), bold(c.muted)),
+    };
+    let body = page_header(
+        f,
+        area,
+        c,
+        vec![
+            Span::styled(" Import", bold(c.accent)),
+            Span::styled(format!("   {}", state), color),
+        ],
+        Some(("r: refresh ".into(), bold(c.muted))),
+    );
+    let sections = app.sections();
+    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
+    app.row_count = index;
+    if app.list_selected >= app.row_count {
+        app.list_selected = app.row_count.saturating_sub(1);
+    }
+    paint_lines(f, app, body, lines);
+}
+
+/// Safe server updates — pinned header with check state and update sections.
+fn render_updates(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
+    let (state, color) = if app.srv_update_checking {
+        ("checking for updates…".to_string(), bold(c.accent))
+    } else if let Some(plan) = &app.srv_update_plan {
+        if plan.has_changes() {
+            (
+                format!(
+                    "{} change(s) available · {} software · {} mod(s)",
+                    plan.changes.len(),
+                    plan.software_changes(),
+                    plan.mod_changes()
+                ),
+                bold(c.accent),
+            )
+        } else {
+            ("up to date".to_string(), bold(c.success))
+        }
+    } else {
+        ("not checked yet".to_string(), bold(c.muted))
+    };
+    let body = page_header(
+        f,
+        area,
+        c,
+        vec![
+            Span::styled(" Updates", bold(c.accent)),
+            Span::styled(format!("   {}", state), color),
+        ],
+        Some(("r: check ".into(), bold(c.muted))),
+    );
+    let sections = app.sections();
+    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
+    app.row_count = index;
+    if app.list_selected >= app.row_count {
+        app.list_selected = app.row_count.saturating_sub(1);
+    }
+    paint_lines(f, app, body, lines);
+}
+
+/// Scheduled maintenance — pinned header with next task and form sections.
+fn render_maintenance(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
+    let now = schedule::now_secs();
+    let (state, color) = match app.schedule.next_task() {
+        Some((kind, at)) => (
+            format!(
+                "next: {} {}",
+                kind.label().to_lowercase(),
+                schedule::format_in(at.saturating_sub(now))
+            ),
+            bold(c.accent),
+        ),
+        None => ("all paused".to_string(), bold(c.muted)),
+    };
+    let body = page_header(
+        f,
+        area,
+        c,
+        vec![
+            Span::styled(" Maintenance", bold(c.accent)),
+            Span::styled(format!("   {}", state), color),
+        ],
+        Some(("r: reload ".into(), bold(c.muted))),
+    );
+    let sections = app.sections();
+    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
+    app.row_count = index;
+    if app.list_selected >= app.row_count {
+        app.list_selected = app.row_count.saturating_sub(1);
+    }
+    paint_lines(f, app, body, lines);
+}
+
 /// Settings — pinned header and grouped key/value form with inline value
 /// dropdowns and action chips.
 fn render_settings(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
@@ -6362,6 +8093,240 @@ mod tests {
             .collect();
         std::fs::write(dir.join("server.properties"), text).unwrap();
         dir
+    }
+
+    #[test]
+    fn crash_and_world_views_expose_findings_and_actions() {
+        let dir = temp_server_dir("crash-world");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(
+            dir.join("logs/latest.log"),
+            "java.lang.OutOfMemoryError: Java heap space\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("world/region")).unwrap();
+        std::fs::write(dir.join("world/level.dat"), "lvl").unwrap();
+        std::fs::write(dir.join("world/region/r.0.0.mca"), "region").unwrap();
+        let mut app = App::new(Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        app.goto(View::Dash);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.view, View::Crash);
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.label.contains("Out of memory") && r.label.contains("confirmed")),
+            "{:?}",
+            rows.iter().map(|r| &r.label).collect::<Vec<_>>()
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("crash_export"))
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(app.view, View::World);
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("world_scan"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "level.dat" && r.value.starts_with("ok"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_and_import_views_expose_previews_and_actions() {
+        let dir = temp_server_dir("install-import");
+        let source = dir.join("existing-source");
+        std::fs::create_dir_all(source.join("world/region")).unwrap();
+        std::fs::create_dir_all(source.join("mods")).unwrap();
+        std::fs::create_dir_all(source.join("logs")).unwrap();
+        std::fs::write(source.join("server.properties"), "level-name=world\n").unwrap();
+        std::fs::write(source.join("eula.txt"), "eula=true\n").unwrap();
+        std::fs::write(source.join("paper-1.20.4-497.jar"), "jar").unwrap();
+        std::fs::write(source.join("world/level.dat"), "level").unwrap();
+        std::fs::write(source.join("world/region/r.0.0.mca"), "region").unwrap();
+        std::fs::write(source.join("mods/foo.jar"), "mod").unwrap();
+        std::fs::write(
+            source.join("logs/latest.log"),
+            "Starting minecraft server version 1.20.4\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        app.goto(View::Dash);
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(app.view, View::Install);
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(rows.iter().any(|r| r.label == "Software"));
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("install_software"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("install_run"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("install_cleanup"))
+        );
+        app.commit_field("install:version".into(), "1.20.4".into());
+        app.commit_field(
+            "install:target".into(),
+            dir.join("installed").to_string_lossy().into_owned(),
+        );
+        let plan = app.install_plan.as_ref().expect("install plan");
+        assert_eq!(plan.software, Software::Paper);
+        assert_eq!(plan.java_required, 17);
+        assert!(plan.steps.iter().any(|s| s.title == "download"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.view, View::Import);
+        app.import_source = source.to_string_lossy().into_owned();
+        app.import_target = dir.join("imported").to_string_lossy().into_owned();
+        app.refresh_import_plan();
+        let plan = app.import_plan.as_ref().expect("import plan");
+        assert!(plan.can_import, "{:?}", plan.blocking);
+        assert_eq!(plan.software, "Paper");
+        assert_eq!(plan.mods, 1);
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "Software" && r.value == "Paper")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("import_run"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("import_pick_zip"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_and_maintenance_views_expose_plans_and_actions() {
+        let dir = temp_server_dir("updates-maintenance");
+        let mut app = App::new(Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        app.goto(View::Dash);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(app.view, View::Updates);
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("srv_update_check"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("srv_update_test"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("srv_update_apply"))
+        );
+
+        app.srv_update_plan = Some(server_update::UpdatePlan {
+            server: server_update::SoftwareStatus {
+                software: "Paper".into(),
+                installed: "1.20.4".into(),
+                latest: "1.21.1 (build 100)".into(),
+                status: "update available".into(),
+                available: true,
+                note: String::new(),
+            },
+            mods: vec![server_update::ModStatus {
+                file: "sodium-0.5.12.jar".into(),
+                name: "Sodium".into(),
+                installed: "0.5.12".into(),
+                latest: Some("0.6.0".into()),
+                status: "update available".into(),
+                available: true,
+                url: None,
+                new_file: None,
+            }],
+            changes: vec![server_update::FileChange {
+                kind: "software".into(),
+                label: "Paper".into(),
+                target: "paper.jar".into(),
+                remove: Some("paper-1.20.4-497.jar".into()),
+                url: "https://example.invalid/paper.jar".into(),
+                from_version: "1.20.4".into(),
+                to_version: "1.21.1 build 100".into(),
+            }],
+            errors: Vec::new(),
+            checked: "2026-01-01 00:00".into(),
+        });
+        app.srv_update_backups = vec![server_update::UpdateBackup {
+            name: "update-20260101-000000".into(),
+            created: "2026-01-01 00:00:00".into(),
+            changed: 2,
+        }];
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.label.contains("Paper") && r.value.contains("1.21.1"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.label == "Sodium" && r.value.contains("0.6.0"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("srv_update_rollback:update-20260101-000000"))
+        );
+        app.action("srv_update_apply");
+        let (_, action) = app.confirm.clone().expect("apply confirmation");
+        assert_eq!(action, "srv_update_apply_confirm");
+        app.confirm = None;
+        app.action("srv_update_rollback:update-20260101-000000");
+        let (_, action) = app.confirm.clone().expect("rollback confirmation");
+        assert_eq!(action, "srv_update_rollback:update-20260101-000000");
+        app.confirm = None;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert_eq!(app.view, View::Maintenance);
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("sched_run:backup"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("sched_run:restart"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("sched_run:cleanup"))
+        );
+        assert!(rows.iter().any(|r| r.label == "next task"));
+        app.action("sched_interval:backup");
+        assert!(app.dropdown.is_some());
+        assert_eq!(
+            app.dropdown_kind,
+            DropKind::ScheduleInterval(schedule::Kind::Backup)
+        );
+        app.dropdown = None;
+        app.dropdown_kind = DropKind::None;
+        app.action("sched_warn");
+        assert_eq!(app.dropdown_kind, DropKind::ScheduleWarn);
+        app.dropdown = None;
+        app.dropdown_kind = DropKind::None;
+        app.action("sched_policy");
+        assert_eq!(app.dropdown_kind, DropKind::SchedulePolicy);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

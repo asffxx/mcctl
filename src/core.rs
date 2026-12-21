@@ -659,8 +659,47 @@ fn split_args(input: &str) -> Vec<String> {
     args
 }
 
+/// Forge/NeoForge installers generate a launcher script instead of a single
+/// top-level server jar. Use it when no recognised jar is present and the
+/// jar setting is still `auto`.
+fn launcher_script(cfg: &Config) -> Option<String> {
+    if cfg.jar != "auto" {
+        return None;
+    }
+    for jar in [
+        "fabric-server-launch.jar",
+        "server.jar",
+        "paper.jar",
+        "purpur.jar",
+        "spigot.jar",
+    ] {
+        if cfg.sp(&[jar]).is_file() {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    if cfg.sp(&["run.bat"]).is_file() {
+        return Some("run.bat".into());
+    }
+    if cfg.sp(&["run.sh"]).is_file() {
+        return Some("run.sh".into());
+    }
+    None
+}
+
 #[cfg(unix)]
 pub fn build_command(cfg: &Config) -> String {
+    if let Some(script) = launcher_script(cfg) {
+        let mut parts: Vec<String> = Vec::new();
+        let jvm = cfg.jvm_args.trim();
+        if !jvm.is_empty() {
+            parts.push(format!("JAVA_TOOL_OPTIONS={}", shell_quote(jvm)));
+        }
+        parts.push("bash".into());
+        parts.push(shell_quote(&script));
+        parts.push("nogui".into());
+        return parts.join(" ");
+    }
     let mut parts = vec![cfg.java.clone()];
     parts.extend(split_args(&cfg.jvm_args));
     parts.push("-jar".into());
@@ -721,12 +760,22 @@ pub fn start_server(cfg: &Config) -> Result<String, String> {
         .append(true)
         .open(logs.join("mcctl-console.log"))
         .map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(&cfg.java);
-    cmd.args(split_args(&cfg.jvm_args))
-        .arg("-jar")
-        .arg(pick_jar(cfg))
-        .arg("nogui")
-        .current_dir(&dir)
+    let mut cmd = if let Some(script) = launcher_script(cfg) {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", &script, "nogui"]);
+        if !cfg.jvm_args.trim().is_empty() {
+            cmd.env("JAVA_TOOL_OPTIONS", cfg.jvm_args.trim());
+        }
+        cmd
+    } else {
+        let mut cmd = Command::new(&cfg.java);
+        cmd.args(split_args(&cfg.jvm_args))
+            .arg("-jar")
+            .arg(pick_jar(cfg))
+            .arg("nogui");
+        cmd
+    };
+    cmd.current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log);
@@ -999,6 +1048,31 @@ mod tests {
         );
         assert_eq!(split_args("  -Xmx4G   "), vec!["-Xmx4G"]);
         assert!(split_args("").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forge_launcher_script_is_used_without_a_jar() {
+        let dir = std::env::temp_dir().join(format!("mcctl-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("run.sh"), "#!/bin/sh\n").unwrap();
+        let cfg = Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            jar: "auto".into(),
+            jvm_args: "-Xms2G -Xmx2G".into(),
+            ..Default::default()
+        };
+        let cmd = build_command(&cfg);
+        assert!(cmd.contains("JAVA_TOOL_OPTIONS='-Xms2G -Xmx2G'"), "{}", cmd);
+        assert!(cmd.contains("bash run.sh nogui"), "{}", cmd);
+        // An explicit jar still wins over the script.
+        let explicit = Config {
+            jar: "server.jar".into(),
+            ..cfg.clone()
+        };
+        assert!(build_command(&explicit).contains("-jar server.jar"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
