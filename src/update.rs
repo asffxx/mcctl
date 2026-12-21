@@ -408,6 +408,22 @@ fn replace_current_exe(new_bin: &Path) -> Result<(), String> {
     replace_exe_at(new_bin, &current)
 }
 
+/// Linux appends " (deleted)" to `/proc/self/exe` once an update has renamed
+/// over the running binary. The original path now holds the new binary, so
+/// strip the suffix before restarting.
+fn restart_path(exe: PathBuf) -> PathBuf {
+    #[cfg(unix)]
+    if let Some(path) = exe.to_string_lossy().strip_suffix(" (deleted)") {
+        return PathBuf::from(path);
+    }
+    exe
+}
+
+/// Path to exec/spawn after a self-update.
+pub fn restart_exe() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(restart_path)
+}
+
 /// Download and install the release. The running process keeps the old code;
 /// the new binary is used on the next start.
 pub fn apply_update(info: &UpdateInfo) -> Result<String, String> {
@@ -514,6 +530,17 @@ mod tests {
     fn broken_release_json_is_an_error() {
         assert!(parse_release("not json").is_err());
         assert!(parse_release(r#"{"assets":[]}"#).is_err());
+    }
+
+    #[test]
+    fn restart_path_strips_the_deleted_suffix() {
+        let normal = PathBuf::from("/tmp/mcctl-rs");
+        assert_eq!(restart_path(normal.clone()), normal);
+        #[cfg(unix)]
+        assert_eq!(
+            restart_path(PathBuf::from("/tmp/mcctl-rs (deleted)")),
+            PathBuf::from("/tmp/mcctl-rs")
+        );
     }
 
     #[test]

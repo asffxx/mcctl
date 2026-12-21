@@ -6,6 +6,7 @@
 *.pdb
 .DS_Store
 Thumbs.db
+.obsidian/
 
 # Local planning notes
 ROADMAP.md

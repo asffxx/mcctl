@@ -5320,19 +5320,25 @@ pub fn run(mut app: App, mut terminal: Term) -> std::io::Result<()> {
                 crossterm::event::DisableMouseCapture,
                 crossterm::cursor::Show
             );
-            let exe = std::env::current_exe()?;
-            let mut cmd = std::process::Command::new(exe);
-            cmd.env("MCCTL_UPDATED_TO", &version);
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                return Err(cmd.exec());
+            // The update already succeeded. If the restart fails, say so
+            // plainly instead of returning a fatal `Error: Os { ... }`.
+            let restart: std::io::Result<()> = update::restart_exe().and_then(|exe| {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.env("MCCTL_UPDATED_TO", &version);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    Err(cmd.exec())
+                }
+                #[cfg(windows)]
+                {
+                    cmd.spawn().map(|_| ())
+                }
+            });
+            if let Err(e) = restart {
+                eprintln!("updated to v{} - restart mcctl ({})", version, e);
             }
-            #[cfg(windows)]
-            {
-                cmd.spawn()?;
-                return Ok(());
-            }
+            return Ok(());
         }
     }
     Ok(())
