@@ -1,14 +1,14 @@
-//! Config shared with the Python mcctl CLI (same ~/.config/mcctl/config.json).
+//! Config stored at ~/.config/mcctl/config.json (or MCCTL_CONFIG).
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/neil"))
 }
 
-/// Expand a leading `~` the way the Python CLI does (`Path.expanduser`).
+/// Expand a leading `~` to the user's home directory.
 pub(crate) fn expand_home(value: &str) -> PathBuf {
     if value == "~" {
         home()
@@ -103,7 +103,7 @@ impl Default for Rcon {
 }
 
 /// One named server instance. The top-level Config fields mirror the active
-/// profile so the Python CLI keeps reading the same JSON.
+/// profile so the file always describes the active server.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct Profile {
     #[serde(default)]
@@ -263,41 +263,57 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let path = Self::path();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut cfg: Self = serde_json::from_str(&text).unwrap_or_default();
-                if cfg.backup_dir.is_empty() {
-                    // Derive the default from the configured server folder so
-                    // both can never point at different servers.
-                    cfg.backup_dir = Path::new(&cfg.server_dir)
-                        .join("backups")
-                        .to_string_lossy()
-                        .into_owned();
-                }
-                if cfg.profiles.is_empty() {
-                    // The top-level fields become the first profile.
-                    cfg.active_profile = "default".into();
-                    cfg.profiles
-                        .insert("default".into(), Profile::from_config(&cfg));
-                }
-                cfg
-            }
+        Self::load_from(&Self::path())
+    }
+
+    /// Load from an explicit path (the CLI's `--config`).
+    pub fn load_from(path: &Path) -> Self {
+        let mut cfg = match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
             Err(_) => Self::default(),
+        };
+        if cfg.backup_dir.is_empty() {
+            // Derive the default from the configured server folder so both
+            // can never point at different servers.
+            cfg.backup_dir = Path::new(&cfg.server_dir)
+                .join("backups")
+                .to_string_lossy()
+                .into_owned();
         }
+        cfg.normalize_profiles();
+        cfg
+    }
+
+    /// Materialize the implicit profile in memory. Read-only commands call
+    /// this on load and never write the result back to disk.
+    fn normalize_profiles(&mut self) {
+        let name = self.profile_name();
+        if !self.profiles.contains_key(&name) {
+            // The top-level fields become this profile.
+            self.profiles
+                .insert(name.clone(), Profile::from_config(self));
+        }
+        self.active_profile = name;
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    /// Atomically write to an explicit path (the CLI's `--config`).
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self).unwrap_or_default();
         // Write to a sibling temp file then rename, so an interrupted save
         // cannot leave a truncated config.json behind.
-        let tmp = path.with_file_name("config.json.tmp");
+        let tmp = path.with_file_name(format!(
+            ".{}.tmp",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
         std::fs::write(&tmp, text + "\n")?;
-        std::fs::rename(&tmp, &path)
+        std::fs::rename(&tmp, path)
     }
 
     pub fn sp(&self, parts: &[&str]) -> PathBuf {
@@ -342,13 +358,28 @@ impl Config {
         true
     }
 
+    /// The config as `name` would see it, without changing the active profile
+    /// or writing anything. Returns `None` for an unknown name.
+    pub fn snapshot_for(&self, name: &str) -> Option<Config> {
+        let mut cfg = self.clone();
+        // The top-level fields are authoritative for the active profile.
+        if name != self.profile_name() {
+            self.profiles.get(name)?.apply_to(&mut cfg);
+        }
+        cfg.active_profile = name.to_string();
+        Some(cfg)
+    }
+
     /// Save the current settings as a new profile and switch to it.
     pub fn add_profile(&mut self, name: &str) -> String {
         let name = self.unique_profile_name(name);
         self.capture_active();
-        self.profiles
-            .insert(name.clone(), Profile::from_config(self));
+        let session = self.unique_tmux_session(&name);
+        let mut profile = Profile::from_config(self);
+        profile.tmux_session = session.clone();
+        self.profiles.insert(name.clone(), profile);
         self.active_profile = name.clone();
+        self.tmux_session = session;
         name
     }
 
@@ -357,9 +388,11 @@ impl Config {
     pub fn add_profile_for(&mut self, base: &str, server_dir: &str) -> String {
         let name = self.unique_profile_name(base);
         self.capture_active();
+        let session = self.unique_tmux_session(&name);
         let mut profile = Profile::from_config(self);
         profile.server_dir = server_dir.to_string();
         profile.jar = "auto".into();
+        profile.tmux_session = session;
         profile.backup_dir = Path::new(server_dir)
             .join("backups")
             .to_string_lossy()
@@ -368,6 +401,48 @@ impl Config {
         self.active_profile = name.clone();
         profile.apply_to(self);
         name
+    }
+
+    /// A tmux session name no other profile uses. New profiles must not
+    /// inherit the active profile's session, or two servers would share one
+    /// console (and stop/start would target the wrong one).
+    fn unique_tmux_session(&self, name: &str) -> String {
+        let clean = |s: &str| -> String {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        };
+        // Reuse the root session name: creating a profile while
+        // "mcserver-survival" is active should yield "mcserver-paper", not
+        // "mcserver-survival-paper".
+        let active = clean(&self.profile_name());
+        let mut base = self.tmux_session.trim().to_string();
+        let stripped = base
+            .strip_suffix(&format!("-{}", active))
+            .map(str::to_string);
+        if let Some(root) = stripped {
+            base = root;
+        }
+        let base = clean(if base.is_empty() { "mcserver" } else { &base });
+        let name = clean(name);
+        let used: BTreeSet<String> = self
+            .profiles
+            .values()
+            .map(|p| p.tmux_session.clone())
+            .collect();
+        let mut candidate = format!("{}-{}", base, name);
+        let mut n = 2;
+        while used.contains(&candidate) {
+            candidate = format!("{}-{}", base, n);
+            n += 1;
+        }
+        candidate
     }
 
     /// Remove a profile; if it was active, another one becomes active.
@@ -466,7 +541,7 @@ mod tests {
         let path = cfg.sp(&["world", "level.dat"]);
         assert!(
             !path.to_string_lossy().starts_with('~'),
-            "tilde must be expanded like the Python CLI"
+            "tilde must be expanded to the home directory"
         );
         assert!(path.ends_with("mc-test/world/level.dat"));
     }
@@ -504,6 +579,28 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_for_targets_a_profile_without_switching() {
+        let mut cfg = Config {
+            server_dir: "/srv/a".into(),
+            ..Default::default()
+        };
+        cfg.add_profile("a");
+        cfg.set("server_dir", "/srv/b".into());
+        cfg.add_profile("b");
+        cfg.set("server_dir", "/srv/c".into());
+
+        let snap = cfg.snapshot_for("a").expect("known profile");
+        assert_eq!(snap.server_dir, "/srv/b");
+        assert_eq!(snap.profile_name(), "a");
+        // The real config is untouched.
+        assert_eq!(cfg.profile_name(), "b");
+        assert_eq!(cfg.server_dir, "/srv/c");
+        // The active profile reads the live top-level fields.
+        assert_eq!(cfg.snapshot_for("b").unwrap().server_dir, "/srv/c");
+        assert!(cfg.snapshot_for("missing").is_none());
+    }
+
+    #[test]
     fn add_profile_for_leaves_the_previous_profile_untouched() {
         let mut cfg = Config {
             server_dir: "/srv/original".into(),
@@ -519,7 +616,10 @@ mod tests {
         assert_eq!(cfg.jar, "auto");
         assert_eq!(cfg.java, "java21");
         assert_eq!(cfg.jvm_args, "-Xmx8G");
-        assert_eq!(cfg.backup_dir, "/srv/new/backups");
+        assert_eq!(
+            std::path::Path::new(&cfg.backup_dir),
+            std::path::Path::new("/srv/new").join("backups")
+        );
         assert!(cfg.switch_profile("default"));
         assert_eq!(cfg.server_dir, "/srv/original");
         assert_eq!(cfg.jar, "paper.jar");
@@ -542,6 +642,71 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"server_dir":"/tmp/mc-test"}"#).unwrap();
         assert!(cfg.profiles.is_empty());
         assert_eq!(cfg.profile_name(), "default");
+    }
+
+    #[test]
+    fn save_to_writes_only_the_given_path() {
+        let dir = std::env::temp_dir().join(format!("mcctl-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a.json");
+        let b = dir.join("b.json");
+        let cfg = Config {
+            server_dir: "/srv/a".into(),
+            ..Default::default()
+        };
+        cfg.save_to(&a).unwrap();
+        let before = std::fs::read(&a).unwrap();
+        let mut other = cfg.clone();
+        other.server_dir = "/srv/b".into();
+        other.save_to(&b).unwrap();
+        assert_eq!(
+            std::fs::read(&a).unwrap(),
+            before,
+            "the other config must not change"
+        );
+        assert_eq!(Config::load_from(&b).server_dir, "/srv/b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_missing_file_normalizes_without_writing() {
+        let dir = std::env::temp_dir().join(format!("mcctl-normalize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("missing.json");
+        let cfg = Config::load_from(&path);
+        assert_eq!(cfg.profile_name(), "default");
+        assert!(cfg.profiles.contains_key("default"));
+        assert!(!path.exists(), "loading must not write a config");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_profiles_get_unique_tmux_sessions() {
+        let mut cfg = Config {
+            tmux_session: "mcserver".into(),
+            ..Default::default()
+        };
+        cfg.add_profile("one");
+        assert_eq!(cfg.tmux_session, "mcserver-one");
+        cfg.add_profile("two");
+        assert_eq!(cfg.tmux_session, "mcserver-two", "names stay short");
+        cfg.add_profile("two");
+        let sessions: BTreeSet<String> = cfg
+            .profiles
+            .values()
+            .map(|p| p.tmux_session.clone())
+            .collect();
+        assert_eq!(
+            sessions.len(),
+            cfg.profiles.len(),
+            "every profile needs its own session: {:?}",
+            sessions
+        );
+        assert!(sessions.iter().all(|s| !s.is_empty()));
+        assert_ne!(
+            cfg.profiles["two"].tmux_session,
+            cfg.profiles["default"].tmux_session
+        );
     }
 
     #[test]

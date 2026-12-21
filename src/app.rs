@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::core::{self, Ping, PlayerEvent, ProcInfo};
 use crate::crash;
 use crate::dialog::{self, FileFilter};
+use crate::doctor;
 use crate::icons;
 use crate::import;
 use crate::install::{self, Software};
@@ -940,7 +941,7 @@ impl App {
         let props = core::read_properties(&shared.read().unwrap_or_else(|e| e.into_inner()))
             .into_iter()
             .collect();
-        let doctor = compute_doctor(&shared.read().unwrap_or_else(|e| e.into_inner()));
+        let doctor = doctor::checks(&shared.read().unwrap_or_else(|e| e.into_inner()));
         let commands = {
             let mut c: Vec<String> = COMMON_COMMANDS.iter().map(|s| s.to_string()).collect();
             let cache = dirs::home_dir()
@@ -1126,7 +1127,7 @@ impl App {
             }
         }
         if view == View::Doctor {
-            let checks = compute_doctor(&self.cfg());
+            let checks = doctor::checks(&self.cfg());
             self.doctor = checks;
         }
         if view == View::Crash {
@@ -2750,7 +2751,7 @@ impl App {
             }
             Some("advanced_toggle") => self.toggle_advanced(),
             Some("doctor_rerun") => {
-                let checks = compute_doctor(&self.cfg());
+                let checks = doctor::checks(&self.cfg());
                 self.doctor = checks;
             }
             Some("set_jar") => {
@@ -3173,7 +3174,7 @@ impl App {
                     cfg.set("server_dir", detected.clone());
                     let _ = cfg.save();
                     let props = core::read_properties(&cfg).into_iter().collect();
-                    let doctor = compute_doctor(&cfg);
+                    let doctor = doctor::checks(&cfg);
                     (props, doctor)
                 };
                 self.props = props;
@@ -3339,7 +3340,7 @@ impl App {
                     (
                         cfg.server_dir.clone(),
                         core::read_properties(&cfg).into_iter().collect(),
-                        compute_doctor(&cfg),
+                        doctor::checks(&cfg),
                     )
                 };
                 self.props = props;
@@ -3438,7 +3439,7 @@ impl App {
                 let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
                 *guard = cfg;
                 let props = core::read_properties(&guard).into_iter().collect();
-                let doctor = compute_doctor(&guard);
+                let doctor = doctor::checks(&guard);
                 (props, doctor)
             };
             self.props = props;
@@ -3552,7 +3553,7 @@ impl App {
                 let _ = cfg.save();
                 if key == "server_dir" {
                     let props = core::read_properties(&cfg).into_iter().collect();
-                    let doctor = compute_doctor(&cfg);
+                    let doctor = doctor::checks(&cfg);
                     (field_value(&cfg, &key), Some((props, doctor)))
                 } else {
                     (field_value(&cfg, &key), None)
@@ -4242,7 +4243,7 @@ impl App {
             let cfg = self.cfg();
             (
                 core::read_properties(&cfg).into_iter().collect(),
-                compute_doctor(&cfg),
+                doctor::checks(&cfg),
                 backups::list_backups(&cfg),
             )
         };
@@ -5128,57 +5129,6 @@ fn parse_policy_option(label: &str) -> Option<(OnlinePolicy, u64)> {
             Some((OnlinePolicy::Defer, minutes.max(1)))
         }
     }
-}
-
-fn compute_doctor(cfg: &Config) -> Vec<(String, bool, String)> {
-    let props = core::read_properties(cfg);
-    let eula = std::fs::read_to_string(cfg.sp(&["eula.txt"]))
-        .unwrap_or_default()
-        .contains("eula=true");
-    let world = cfg
-        .sp(&[props
-            .get("level-name")
-            .map(String::as_str)
-            .unwrap_or("world")])
-        .is_dir();
-    let java = std::process::Command::new(&cfg.java)
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    #[cfg(unix)]
-    let console = {
-        let tmux = std::process::Command::new("tmux")
-            .arg("-V")
-            .stdout(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        ("tmux".to_string(), tmux, "installed".to_string())
-    };
-    #[cfg(windows)]
-    let console = {
-        let rcon = props
-            .get("enable-rcon")
-            .map(|v| v == "true")
-            .unwrap_or(false)
-            && !cfg.rcon.password.is_empty();
-        ("RCON".to_string(), rcon, "configured".to_string())
-    };
-    vec![
-        (
-            "server.properties".into(),
-            cfg.sp(&["server.properties"]).is_file(),
-            "present".into(),
-        ),
-        ("EULA".into(), eula, "accepted".into()),
-        ("World".into(), world, "found".into()),
-        ("Java".into(), java, "available".into()),
-        console,
-        ("Config".into(), Config::path().is_file(), "saved".into()),
-    ]
 }
 
 fn worker_loop(cfg: Arc<RwLock<Config>>, tx: Sender<Msg>) {

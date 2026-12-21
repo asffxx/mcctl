@@ -131,7 +131,7 @@ fn listening_ports() -> HashMap<u32, Vec<u16>> {
 /// Match one process against the known agent signatures.
 fn match_agent(exe: &str, args: &[String], lower: &str) -> Option<(&'static str, &'static str)> {
     // A shell that merely mentions an agent is not the agent itself; the
-    // binary must appear as a real argument (by basename, like the Python CLI).
+    // binary must appear as a real argument (matched by basename).
     if SHELLS.contains(&exe)
         && !args
             .iter()

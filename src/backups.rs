@@ -1,4 +1,4 @@
-//! World/config backups — same directory layout as the Python mcctl.
+//! World/config backups: one self-describing folder per backup.
 use crate::config::Config;
 use crate::core::read_properties;
 use chrono::Local;

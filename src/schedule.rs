@@ -949,6 +949,8 @@ mod tests {
             .open(&old_tmp)
             .unwrap();
         file.set_modified(old_time).unwrap();
+        // Windows cannot remove a file that still has an open handle.
+        drop(file);
         let fresh_tmp = root.join("world/region/fresh.tmp");
         std::fs::write(&fresh_tmp, "new").unwrap();
         let old_log = root.join("logs/2024-01-01-1.log.gz");

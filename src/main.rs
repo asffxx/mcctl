@@ -2,10 +2,12 @@
 mod agents;
 mod app;
 mod backups;
+mod cli;
 mod config;
 mod core;
 mod crash;
 mod dialog;
+mod doctor;
 mod icons;
 mod import;
 mod install;
@@ -36,22 +38,18 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("mcctl-rs {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+fn main() -> std::process::ExitCode {
+    match cli::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            std::process::ExitCode::from(e.code)
+        }
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "mcctl-rs — clickable Minecraft server manager TUI\n\n\
-                  Usage: mcctl-rs [--version] [--help]\n\n\
-                  Keys: 1-9/0/s views, Ctrl+T theme, Ctrl+S save, Ctrl+C quit.\n\
-                  Uses ~/.config/mcctl/config.json (shared with the Python CLI)."
-        );
-        return Ok(());
-    }
+}
 
+/// Enter the alternate screen and run the TUI until the user quits.
+pub(crate) fn run_tui(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     enable_raw_mode()?;
     let mut out = stdout();
     if let Err(e) = execute!(out, EnterAlternateScreen, EnableMouseCapture) {
@@ -71,7 +69,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // which can time out in some terminals/PTYs. The first draw fills the screen.
     let terminal = Terminal::new(backend)?;
 
-    let cfg = Config::load();
     let app = app::App::new(cfg);
     let result = app::run(app, terminal);
     // `_guard` performs the terminal cleanup as it drops.

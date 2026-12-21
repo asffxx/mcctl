@@ -56,6 +56,36 @@ fn norm_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Comparable text form of a path. Windows canonicalize returns a verbatim
+/// path (`\\?\C:\...`) while plain joins do not, and Windows paths are
+/// case-insensitive.
+fn path_key(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", rest)
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            text
+        };
+        text.replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+/// True when `target` is `source` or lives below it.
+fn is_within(target: &Path, source: &Path) -> bool {
+    let target = path_key(target);
+    let source = path_key(source);
+    let source = source.trim_end_matches(std::path::MAIN_SEPARATOR);
+    target == source || target.starts_with(&format!("{}{}", source, std::path::MAIN_SEPARATOR))
+}
+
 fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() {
         norm_path(path)
@@ -63,6 +93,31 @@ fn absolute(path: &Path) -> PathBuf {
         std::env::current_dir()
             .map(|cwd| norm_path(&cwd.join(path)))
             .unwrap_or_else(|_| norm_path(path))
+    }
+}
+
+/// Absolute path with the deepest existing ancestor canonicalized.
+/// Windows canonicalize can return a different form (verbatim prefix, short
+/// names) than a plain join, so both sides of a containment check must be
+/// resolved the same way.
+fn absolute_existing(path: &Path) -> PathBuf {
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(base) = std::fs::canonicalize(cur) {
+            let mut out = base;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return absolute(path),
+        }
     }
 }
 
@@ -661,11 +716,10 @@ pub fn plan(cfg: &Config, source: &str, target: &str) -> Result<ImportPlan, Stri
         let target_path = expand(&target_trimmed);
         let source_abs =
             std::fs::canonicalize(&source_path).unwrap_or_else(|_| absolute(&source_path));
-        let target_abs =
-            std::fs::canonicalize(&target_path).unwrap_or_else(|_| absolute(&target_path));
-        if target_abs == source_abs {
+        let target_abs = absolute_existing(&target_path);
+        if path_key(&target_abs) == path_key(&source_abs) {
             blocking.push("Destination is the same as the source.".into());
-        } else if target_abs.starts_with(&source_abs) {
+        } else if is_within(&target_abs, &source_abs) {
             blocking.push("Destination cannot be inside the source folder.".into());
         }
         if target_path.is_file() {
@@ -933,6 +987,15 @@ mod tests {
             "{:?}",
             plan.warnings
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn absolute_existing_resolves_a_missing_child_of_an_existing_folder() {
+        let root = temp("abs");
+        let base = std::fs::canonicalize(&root).unwrap();
+        let got = absolute_existing(&root.join("missing").join("child"));
+        assert_eq!(got, base.join("missing").join("child"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

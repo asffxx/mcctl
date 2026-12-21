@@ -3,8 +3,8 @@
 .SYNOPSIS
     Build and install mcctl on Windows.
 .DESCRIPTION
-    Builds the Rust TUI (mcctl-rs.exe), installs it to
-    %LOCALAPPDATA%\Programs\mcctl, creates the mcctl.cmd wrapper and adds
+    Builds the Rust TUI + CLI (mcctl-rs.exe), installs it to
+    %LOCALAPPDATA%\Programs\mcctl, creates the mcctl.cmd launcher and adds
     the install folder to the user PATH.
 .PARAMETER Prefix
     Install directory. Defaults to %LOCALAPPDATA%\Programs\mcctl.
@@ -68,38 +68,11 @@ if (-not (Test-Path $SourceBin)) {
 New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
 Copy-Item -Force $SourceBin (Join-Path $Prefix 'mcctl-rs.exe')
 
-# Locate the shared Python CLI if this repository layout is present.
-$Cli = Join-Path (Split-Path -Parent $Here) 'mcctl\mcctl.py'
-$PythonExe = $null
-$PythonArgs = ''
-if (Test-Path $Cli) {
-    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
-    $python = Get-Command python -ErrorAction SilentlyContinue
-    if ($pyLauncher) {
-        $PythonExe = $pyLauncher.Path
-        $PythonArgs = '-3 '
-    } elseif ($python) {
-        $PythonExe = $python.Path
-    }
-}
-
 $Wrapper = @'
 @echo off
-setlocal
-if "%~1"=="" goto tui
-if /I "%~1"=="ui" goto tui
-if /I "%~1"=="tui" goto tui
-goto cli
-:tui
 "%~dp0mcctl-rs.exe" %*
 exit /b %ERRORLEVEL%
-:cli
 '@
-if ($PythonExe -and (Test-Path $Cli)) {
-    $Wrapper += "`r`n`"$PythonExe`" $PythonArgs`"$Cli`" %*`r`nexit /b %ERRORLEVEL%`r`n"
-} else {
-    $Wrapper += "`r`necho Python CLI not found. Launch mcctl with no arguments for the TUI.`r`nexit /b 1`r`n"
-}
 Set-Content -Path (Join-Path $Prefix 'mcctl.cmd') -Value $Wrapper -Encoding ASCII
 
 if (-not $NoPath) {
@@ -112,8 +85,8 @@ if (-not $NoPath) {
 }
 
 Write-Host "Installed: $(Join-Path $Prefix 'mcctl-rs.exe')"
-Write-Host "Installed: $(Join-Path $Prefix 'mcctl.cmd') (TUI + CLI wrapper)"
+Write-Host "Installed: $(Join-Path $Prefix 'mcctl.cmd') (launcher for mcctl-rs.exe)"
 if (-not $NoPath) {
     Write-Host "Added $Prefix to your user PATH. Open a new terminal to use 'mcctl'."
 }
-Write-Host "Note: the server backend currently targets Linux (tmux + /proc)."
+Write-Host "Runtime: Java is needed to run the server; console commands on Windows use RCON."

@@ -70,3 +70,4 @@ if (-not $NoPath) {
     Write-Host "Added $Prefix to your user PATH. Open a new terminal to use 'mcctl'."
 }
 Write-Host "No Rust, Cargo, Python, or compiler needed."
+Write-Host "Runtime: Java is needed to run the server; console commands use RCON."

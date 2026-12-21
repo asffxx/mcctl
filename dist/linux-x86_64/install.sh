@@ -20,14 +20,12 @@ fi
 
 mkdir -p "$BIN_DIR"
 install -m 0755 "$SRC" "$BIN_DIR/mcctl-rs"
-cat > "$BIN_DIR/mcctl" <<'WRAPPER'
-#!/usr/bin/env bash
-exec "$(dirname -- "$0")/mcctl-rs" "$@"
-WRAPPER
-chmod +x "$BIN_DIR/mcctl"
+rm -f "$BIN_DIR/mcctl"
+ln -s mcctl-rs "$BIN_DIR/mcctl"
 
 echo "Installed: $BIN_DIR/mcctl-rs"
-echo "Installed: $BIN_DIR/mcctl"
+echo "Installed: $BIN_DIR/mcctl (symlink to mcctl-rs)"
+echo "Runtime: Java is needed to run the server; tmux is needed for server control on Linux."
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "Add $BIN_DIR to PATH to run 'mcctl'." ;;

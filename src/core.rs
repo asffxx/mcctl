@@ -720,6 +720,8 @@ pub fn start_server(cfg: &Config) -> Result<String, String> {
     if session_exists(cfg) {
         let _ = Command::new("tmux")
             .args(["kill-session", "-t", &cfg.tmux_session])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
     let cmd = build_command(cfg);
@@ -858,12 +860,36 @@ fn kill_process(pid: u32) {
 fn kill_tmux_session(cfg: &Config) {
     #[cfg(unix)]
     if session_exists(cfg) {
+        // The server may exit between the check and the kill; never leak
+        // tmux's "can't find session" into the CLI/TUI output.
         let _ = Command::new("tmux")
             .args(["kill-session", "-t", &cfg.tmux_session])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
     #[cfg(windows)]
     let _ = cfg;
+}
+
+/// Wait up to `secs` for every server process to exit. True when none remain.
+fn wait_until_stopped(cfg: &Config, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline && !find_server_processes(cfg).is_empty() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    find_server_processes(cfg).is_empty()
+}
+
+/// Kill every remaining server process and give the OS a moment to reap them.
+fn force_kill_all(cfg: &Config) {
+    for p in find_server_processes(cfg) {
+        kill_process(p.pid);
+    }
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_until && !find_server_processes(cfg).is_empty() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub fn stop_server(cfg: &Config, force: bool) -> Result<String, String> {
@@ -880,21 +906,43 @@ pub fn stop_server(cfg: &Config, force: bool) -> Result<String, String> {
         // No usable console (tmux/RCON gone) — fall through to a hard stop.
         force = true;
     }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline && !find_server_processes(cfg).is_empty() {
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    if !find_server_processes(cfg).is_empty() {
+    if !wait_until_stopped(cfg, 30) {
         if !force {
             return Err("did not stop in time; use force".into());
         }
-        for p in find_server_processes(cfg) {
-            kill_process(p.pid);
+        force_kill_all(cfg);
+    }
+    kill_tmux_session(cfg);
+    Ok("server stopped".into())
+}
+
+/// CLI stop: try the console first and never escalate to a hard kill unless
+/// `force` is set. Unlike `stop_server`, an unusable console is an error.
+pub fn stop_server_checked(cfg: &Config, force: bool) -> Result<String, String> {
+    if find_server_processes(cfg).is_empty() {
+        if session_exists(cfg) {
+            // No server process to kill; just close a leftover/booting session.
+            kill_tmux_session(cfg);
+            return Ok("server stopped".into());
         }
-        let wait_until = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < wait_until && !find_server_processes(cfg).is_empty() {
-            std::thread::sleep(Duration::from_millis(100));
+        return Ok("server was not running".into());
+    }
+    if let Err(e) = send_console(cfg, "stop") {
+        if !force {
+            return Err(format!(
+                "could not send 'stop' to the server console: {} (retry with --force to kill)",
+                e
+            ));
         }
+        force_kill_all(cfg);
+        kill_tmux_session(cfg);
+        return Ok("server stopped (forced)".into());
+    }
+    if !wait_until_stopped(cfg, 30) {
+        if !force {
+            return Err("server did not stop within 30s; retry with --force".into());
+        }
+        force_kill_all(cfg);
     }
     kill_tmux_session(cfg);
     Ok("server stopped".into())
@@ -906,6 +954,12 @@ pub fn wait_ready(cfg: &Config, timeout_secs: u64) -> (bool, String) {
     let log = latest_log(cfg);
     while Instant::now() < deadline {
         if find_server_processes(cfg).is_empty() {
+            // tmux spawns a shell first, so the java process can appear a
+            // moment later. Only treat it as a crash once the session is gone.
+            if session_exists(cfg) {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
             return (false, "server exited during startup".into());
         }
         // Ignore a "Done (" left over from the previous run: only trust the

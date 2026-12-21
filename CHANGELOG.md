@@ -13,6 +13,10 @@ Notable changes for mcctl. Versions follow semver.
   click) on Properties, App Settings, Backups, Mods, World, Install, Import,
   Updates and Maintenance. Safety warnings and blocking errors stay visible in
   Basic mode.
+- Rust command-line interface: `start`, `stop`, `restart`, `status`, `logs`,
+  `console`, `doctor`, `profile`, `backup` and `mods`, with `--server`,
+  `--json` and `--config`. Running `mcctl` with no command still opens the TUI.
+- MIT license.
 
 ### Changed
 
@@ -23,7 +27,6 @@ Notable changes for mcctl. Versions follow semver.
   still forces a save.
 - Backups actions use clearer labels (`delete old backups`), and footers show
   the current page's `a: advanced` hint.
-
 ### Fixed
 
 - Reset settings now asks for confirmation before discarding configuration.
