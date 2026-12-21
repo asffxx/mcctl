@@ -194,7 +194,7 @@ make check      # fmt-check, lint, test, release build
 make snapshot   # golden frames for every view
 ```
 
-Demo assets were captured from the real application with disposable test data; see [docs/demo.md](docs/demo.md).
+Demo assets were captured from the real application with disposable test data; they live in `docs/assets/`.
 
 ## License
 
