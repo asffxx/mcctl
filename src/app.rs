@@ -26,7 +26,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::Stdout;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum View {
     Dash,
     Console,
@@ -58,24 +58,54 @@ pub enum View {
 }
 
 const NAV: &[(View, &str, &str)] = &[
+    // OPERATE — everyday server management
     (View::Dash, "Dashboard", "1"),
     (View::Console, "Console", "2"),
     (View::Players, "Players", "3"),
-    (View::Agents, "Agents", "4"),
     (View::Logs, "Logs", "5"),
+    (View::Agents, "Agents", "4"),
+    // SERVER — configuration and data
+    (View::Props, "Properties", "8"),
     (View::Backups, "Backups", "6"),
     (View::Mods, "Mods", "7"),
-    (View::Props, "Properties", "8"),
+    (View::World, "World", "w"),
+    // DIAGNOSTICS
     (View::Doctor, "Doctor", "9"),
     (View::Crash, "Crash", "c"),
-    (View::World, "World", "w"),
+    // LIFECYCLE — install, migrate, update, maintain
     (View::Install, "Install", "i"),
     (View::Import, "Import", "m"),
     (View::Updates, "Updates", "u"),
     (View::Maintenance, "Maintenance", "t"),
-    (View::Settings, "Settings", "0"),
+    // SYSTEM — app preferences and first-run setup
+    (View::Settings, "App Settings", "0"),
     (View::Setup, "Setup", "s"),
 ];
+
+/// Semantic tone of a row value, so every view shows states the same way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tone {
+    Normal,
+    /// The primary action of a page: drawn in accent, not just another chip.
+    Primary,
+    Muted,
+    Ok,
+    Warn,
+    Error,
+}
+
+impl Tone {
+    fn style(self, c: &Colors) -> Style {
+        match self {
+            Tone::Normal => style(c.foreground),
+            Tone::Primary => bold(c.accent),
+            Tone::Muted => style(c.muted).add_modifier(Modifier::ITALIC),
+            Tone::Ok => style(c.success),
+            Tone::Warn => style(c.warning),
+            Tone::Error => style(c.error),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Row {
@@ -85,6 +115,7 @@ struct Row {
     dropdown: bool,
     /// Identifier the action operates on (e.g. the exact property key).
     payload: Option<String>,
+    tone: Tone,
 }
 impl Row {
     fn plain(label: impl Into<String>, value: impl Into<String>) -> Self {
@@ -94,6 +125,7 @@ impl Row {
             action: None,
             dropdown: false,
             payload: None,
+            tone: Tone::Normal,
         }
     }
     fn action(label: impl Into<String>, value: impl Into<String>, id: &str) -> Self {
@@ -103,6 +135,7 @@ impl Row {
             action: Some(id.into()),
             dropdown: false,
             payload: None,
+            tone: Tone::Normal,
         }
     }
     fn dropdown(label: impl Into<String>, value: impl Into<String>, id: &str) -> Self {
@@ -112,6 +145,7 @@ impl Row {
             action: Some(id.into()),
             dropdown: true,
             payload: None,
+            tone: Tone::Normal,
         }
     }
     /// A server.properties row that edits exactly `key`.
@@ -122,7 +156,27 @@ impl Row {
             action: Some("prop_row".into()),
             dropdown: true,
             payload: Some(key.to_string()),
+            tone: Tone::Normal,
         }
+    }
+    /// Secondary information: quiet and italic.
+    fn muted(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            tone: Tone::Muted,
+            ..Self::plain(label, value)
+        }
+    }
+    /// An action that cannot run yet; it stays visible but does nothing.
+    fn disabled(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            action: None,
+            tone: Tone::Muted,
+            ..Self::plain(label, value)
+        }
+    }
+    fn with_tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
     }
 }
 
@@ -211,6 +265,7 @@ struct Colors {
     surface: Color,
     panel: Color,
     success: Color,
+    warning: Color,
     error: Color,
     muted: Color,
 }
@@ -223,6 +278,7 @@ impl Colors {
             surface: hex(p.surface),
             panel: hex(p.panel),
             success: hex(p.success),
+            warning: hex(p.warning),
             error: hex(p.error),
             muted: dim(hex(p.foreground)),
         }
@@ -778,7 +834,8 @@ pub struct App {
     nav_rects: Vec<(View, Rect)>,
     confirm: Option<(String, String)>,
     confirm_rects: Vec<(&'static str, Rect)>,
-    show_advanced: bool,
+    /// Views with their Basic/Advanced toggle turned on.
+    advanced_views: BTreeSet<View>,
     advanced_rect: Option<Rect>,
     /// Last selected backup row, so the pinned "restore selected" action works
     /// even when the cursor has moved onto the action row.
@@ -835,6 +892,8 @@ pub struct App {
     import_target: String,
     import_plan: Option<import::ImportPlan>,
     import_error: Option<String>,
+    import_busy: bool,
+    import_status: String,
     /// Server software and mod update plan for the Updates view.
     srv_update_plan: Option<server_update::UpdatePlan>,
     srv_update_checking: bool,
@@ -854,23 +913,6 @@ pub struct App {
 }
 
 impl App {
-    /// Keys hidden behind the ADVANCED section, in display order.
-    fn advanced_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = PROP_META
-            .iter()
-            .filter(|(_, category, _)| ADVANCED_CATEGORIES.contains(category))
-            .filter(|(key, _, _)| self.props.iter().any(|(k, _)| k == key))
-            .map(|(key, _, _)| key.to_string())
-            .collect();
-        // Unknown/future keys also land in ADVANCED, so count them too.
-        for (key, _) in &self.props {
-            if ADVANCED_CATEGORIES.contains(&prop_category(key).0) && !keys.contains(key) {
-                keys.push(key.clone());
-            }
-        }
-        keys
-    }
-
     pub fn new(cfg: Config) -> Self {
         let mut cfg = cfg;
         if themes::by_name(&cfg.ui_theme).is_none() {
@@ -950,7 +992,7 @@ impl App {
             nav_rects: Vec::new(),
             confirm: None,
             confirm_rects: Vec::new(),
-            show_advanced: false,
+            advanced_views: BTreeSet::new(),
             advanced_rect: None,
             selected_backup: None,
             update: None,
@@ -982,6 +1024,8 @@ impl App {
             import_target: String::new(),
             import_plan: None,
             import_error: None,
+            import_busy: false,
+            import_status: String::new(),
             srv_update_plan: None,
             srv_update_checking: false,
             srv_update_status: String::new(),
@@ -1007,6 +1051,24 @@ impl App {
         themes::by_name(&self.palette)
             .or_else(|| themes::by_name("synthwave"))
             .unwrap()
+    }
+    /// Whether the page currently shows its Advanced section.
+    fn is_advanced(&self, view: View) -> bool {
+        self.advanced_views.contains(&view)
+    }
+    fn toggle_advanced(&mut self) {
+        let view = self.view;
+        if !supports_advanced(view) {
+            return;
+        }
+        if !self.advanced_views.remove(&view) {
+            self.advanced_views.insert(view);
+        }
+        self.notify(format!(
+            "advanced  {}",
+            if self.is_advanced(view) { "on" } else { "off" }
+        ));
+        self.dirty = true;
     }
     fn icon(&self, name: &str) -> &'static str {
         icons::glyph(name, &self.cfg().ui_icons)
@@ -1125,6 +1187,16 @@ impl App {
                 } else {
                     actions.push(Row::action("start", "start server", "start"));
                 }
+                if !Path::new(&self.cfg().server_dir).is_dir() {
+                    actions.insert(
+                        0,
+                        Row::action(
+                            "server",
+                            "server folder not found · open setup",
+                            "setup_view",
+                        ),
+                    );
+                }
                 actions.push(Row::action("backup", "create backup", "backup_new"));
                 actions.push(Row::action("console", "open console", "console"));
                 if let Some(info) = &self.update {
@@ -1137,7 +1209,7 @@ impl App {
                 let recent: Vec<PlayerEvent> =
                     self.player_history.iter().rev().take(12).cloned().collect();
                 let activity = if recent.is_empty() {
-                    vec![Row::plain("activity", "no player events yet")]
+                    vec![Row::muted("activity", "no player events yet")]
                 } else {
                     recent
                         .iter()
@@ -1170,7 +1242,7 @@ impl App {
             View::Players => {
                 let online = !self.snapshot.procs.is_empty();
                 let players: Vec<Row> = if self.snapshot.ping.players.is_empty() {
-                    vec![Row::plain(
+                    vec![Row::muted(
                         "",
                         if online {
                             "no players online"
@@ -1189,7 +1261,7 @@ impl App {
                 let recent: Vec<PlayerEvent> =
                     self.player_history.iter().rev().take(20).cloned().collect();
                 let activity: Vec<Row> = if recent.is_empty() {
-                    vec![Row::plain("", "no player events yet")]
+                    vec![Row::muted("", "no player events yet")]
                 } else {
                     recent
                         .iter()
@@ -1209,7 +1281,7 @@ impl App {
             }
             View::Agents => {
                 let detected: Vec<Row> = if self.snapshot.agents.is_empty() {
-                    vec![Row::plain("", "no agents detected")]
+                    vec![Row::muted("", "no agents detected")]
                 } else {
                     self.snapshot
                         .agents
@@ -1232,7 +1304,7 @@ impl App {
                         .collect()
                 };
                 let urls: Vec<Row> = if self.snapshot.urls.is_empty() {
-                    vec![Row::plain("", "no public URLs")]
+                    vec![Row::muted("", "no public URLs")]
                 } else {
                     self.snapshot
                         .urls
@@ -1243,6 +1315,7 @@ impl App {
                             action: Some("url_copy".into()),
                             dropdown: false,
                             payload: Some(u.clone()),
+                            tone: Tone::Normal,
                         })
                         .collect()
                 };
@@ -1286,7 +1359,7 @@ impl App {
                 ],
             }],
             View::Backups => {
-                let mut rows: Vec<Row> = self
+                let rows: Vec<Row> = self
                     .snapshot
                     .backups
                     .iter()
@@ -1301,18 +1374,25 @@ impl App {
                         action: Some("restore".into()),
                         dropdown: false,
                         payload: Some(b.name.clone()),
+                        tone: Tone::Normal,
                     })
                     .collect();
-                if rows.is_empty() {
-                    rows.push(Row::plain("backups", "none yet"));
-                }
-                let out = vec![
+                let has_backups = !self.snapshot.backups.is_empty();
+                let mut out = vec![
                     Section {
                         title: "ACTIONS",
                         rows: vec![
                             Row::action("create", "new backup", "backup_new"),
-                            Row::action("restore", "restore selected", "restore"),
-                            Row::action("prune", "prune old", "prune"),
+                            if has_backups {
+                                Row::action("restore", "restore selected", "restore")
+                            } else {
+                                Row::disabled("restore", "no backups yet")
+                            },
+                            if has_backups {
+                                Row::action("prune", "delete old backups", "prune")
+                            } else {
+                                Row::disabled("prune", "nothing to prune")
+                            },
                         ],
                     },
                     Section {
@@ -1320,6 +1400,16 @@ impl App {
                         rows,
                     },
                 ];
+                if self.is_advanced(View::Backups) {
+                    let cfg = self.cfg();
+                    out.push(Section {
+                        title: "STORAGE",
+                        rows: vec![
+                            Row::action("Backup folder", cfg.backup_dir.clone(), "set_backup_dir"),
+                            Row::dropdown("Backups to keep", cfg.backup_keep.to_string(), "keep"),
+                        ],
+                    });
+                }
                 out
             }
             View::Mods => {
@@ -1396,31 +1486,6 @@ impl App {
                             .collect(),
                     });
                 }
-                if let Some(pack) = &self.modpack {
-                    let diff = mods::modpack_diff(&self.mod_scan, pack);
-                    let mut rows = vec![
-                        Row::plain(
-                            pack.name.clone(),
-                            if pack.version.is_empty() {
-                                pack.source.clone()
-                            } else {
-                                format!("v{} · {}", pack.version, pack.source)
-                            },
-                        ),
-                        Row::plain("missing", diff.missing.len().to_string()),
-                        Row::plain("extra", diff.extra.len().to_string()),
-                    ];
-                    for file in diff.missing.iter().take(20) {
-                        rows.push(Row::plain("", format!("  missing {}", file)));
-                    }
-                    for file in diff.extra.iter().take(20) {
-                        rows.push(Row::plain("", format!("  extra {}", file)));
-                    }
-                    sections.push(Section {
-                        title: "MODPACK",
-                        rows,
-                    });
-                }
                 // Chips name what they will act on, so a click is never a
                 // surprise; the remembered selection survives the click.
                 let marked = self.marked_mods();
@@ -1435,6 +1500,49 @@ impl App {
                             .as_ref()
                             .and_then(|f| self.mod_scan.mods.iter().find(|m| &m.file == f).cloned())
                     });
+                if self.is_advanced(View::Mods) {
+                    if let Some(m) = &current {
+                        let mut rows = vec![
+                            Row::plain("File", m.file.clone()),
+                            Row::plain("Mod ID", m.id.clone()),
+                            Row::plain("Version", m.version.clone()),
+                            Row::plain("Size", backups::human_size(m.size)),
+                            Row::plain("Status", if m.enabled { "enabled" } else { "disabled" }),
+                        ];
+                        if !m.duplicates.is_empty() {
+                            rows.push(Row::plain("Duplicates", m.duplicates.join(", ")));
+                        }
+                        sections.push(Section {
+                            title: "SELECTED MOD",
+                            rows,
+                        });
+                    }
+                    if let Some(pack) = &self.modpack {
+                        let diff = mods::modpack_diff(&self.mod_scan, pack);
+                        let mut rows = vec![
+                            Row::plain(
+                                pack.name.clone(),
+                                if pack.version.is_empty() {
+                                    pack.source.clone()
+                                } else {
+                                    format!("v{} · {}", pack.version, pack.source)
+                                },
+                            ),
+                            Row::plain("missing", diff.missing.len().to_string()),
+                            Row::plain("extra", diff.extra.len().to_string()),
+                        ];
+                        for file in diff.missing.iter().take(20) {
+                            rows.push(Row::plain("", format!("  missing {}", file)));
+                        }
+                        for file in diff.extra.iter().take(20) {
+                            rows.push(Row::plain("", format!("  extra {}", file)));
+                        }
+                        sections.push(Section {
+                            title: "MODPACK",
+                            rows,
+                        });
+                    }
+                }
                 let toggle = if !marked.is_empty() {
                     if marked.iter().all(|m| m.enabled) {
                         format!("disable {} mods", marked.len())
@@ -1472,8 +1580,9 @@ impl App {
             View::Props => {
                 // Group by category, ordered by importance (see CATEGORY_ORDER).
                 type RankedRows = Vec<(usize, String, Row)>;
+                let show_advanced = self.is_advanced(View::Props);
                 let mut categories: Vec<&'static str> = CATEGORY_ORDER.to_vec();
-                if self.show_advanced {
+                if show_advanced {
                     categories.extend(ADVANCED_CATEGORIES.iter().copied());
                 }
                 let mut grouped: Vec<(&'static str, RankedRows)> = categories
@@ -1482,7 +1591,7 @@ impl App {
                     .collect();
                 for (key, value) in &self.props {
                     let (title, rank) = prop_category(key);
-                    if !self.show_advanced && ADVANCED_CATEGORIES.contains(&title) {
+                    if !show_advanced && ADVANCED_CATEGORIES.contains(&title) {
                         continue;
                     }
                     let editing = matches!(&self.input,
@@ -1611,15 +1720,18 @@ impl App {
                             },
                         ));
                     }
-                    for folder in &report.folders {
-                        usage_rows.push(Row::plain(
-                            folder.path.clone(),
-                            format!(
-                                "{} · {} file(s)",
-                                backups::human_size(folder.bytes),
-                                folder.files
-                            ),
-                        ));
+                    let advanced = self.is_advanced(View::World);
+                    if advanced {
+                        for folder in &report.folders {
+                            usage_rows.push(Row::plain(
+                                folder.path.clone(),
+                                format!(
+                                    "{} · {} file(s)",
+                                    backups::human_size(folder.bytes),
+                                    folder.files
+                                ),
+                            ));
+                        }
                     }
                     usage_rows.push(Row::plain("total", backups::human_size(report.total_bytes)));
                 }
@@ -1633,15 +1745,11 @@ impl App {
                         )
                     })
                     .collect();
-                let warning_rows: Vec<Row> = if report.warnings.is_empty() {
-                    vec![Row::plain("", "none")]
-                } else {
-                    report
-                        .warnings
-                        .iter()
-                        .map(|w| Row::plain("warning", w.clone()))
-                        .collect()
-                };
+                let warning_rows: Vec<Row> = report
+                    .warnings
+                    .iter()
+                    .map(|w| Row::plain("warning", w.clone()))
+                    .collect();
                 let cleanup_rows: Vec<Row> = if report.cleanup.is_empty() {
                     vec![Row::plain("", "nothing to clean up")]
                 } else {
@@ -1671,8 +1779,9 @@ impl App {
                 } else {
                     vec![Row::plain("chunky", "not installed in server/ or plugins/")]
                 };
+                let advanced = self.is_advanced(View::World);
                 let mut action_rows = vec![Row::action("scan", "scan world again", "world_scan")];
-                if chunky.installed {
+                if advanced && chunky.installed {
                     action_rows.push(Row::action("chunky", "start pregeneration", "chunky_start"));
                     action_rows.push(Row::action(
                         "chunky",
@@ -1680,7 +1789,7 @@ impl App {
                         "chunky_cancel",
                     ));
                 }
-                vec![
+                let mut out = vec![
                     Section {
                         title: "USAGE",
                         rows: usage_rows,
@@ -1689,23 +1798,28 @@ impl App {
                         title: "CHECKS",
                         rows: check_rows,
                     },
-                    Section {
+                ];
+                if !warning_rows.is_empty() {
+                    out.push(Section {
                         title: "WARNINGS",
                         rows: warning_rows,
-                    },
-                    Section {
+                    });
+                }
+                if advanced {
+                    out.push(Section {
                         title: "CLEANUP (REPORT ONLY)",
                         rows: cleanup_rows,
-                    },
-                    Section {
+                    });
+                    out.push(Section {
                         title: "CHUNKY",
                         rows: chunky_rows,
-                    },
-                    Section {
-                        title: "ACTIONS",
-                        rows: action_rows,
-                    },
-                ]
+                    });
+                }
+                out.push(Section {
+                    title: "ACTIONS",
+                    rows: action_rows,
+                });
+                out
             }
             View::Install => {
                 let editing_version = matches!(
@@ -1759,14 +1873,17 @@ impl App {
                     .map(|p| p.memory.clone())
                     .filter(|m| !m.trim().is_empty())
                     .unwrap_or_else(|| "(default)".into());
-                let installer_rows = vec![
+                let advanced = self.is_advanced(View::Install);
+                let mut installer_rows = vec![
                     Row::dropdown("Software", self.install_software.name(), "install_software"),
                     Row::action("Minecraft version", version_shown, "install_version"),
                     Row::action("Install folder", target_shown, "install_target"),
-                    Row::plain("Java", java_value),
-                    Row::plain("Memory", memory_value),
-                    Row::plain("Disk space", disk_value),
                 ];
+                if advanced {
+                    installer_rows.push(Row::plain("Java", java_value));
+                    installer_rows.push(Row::plain("Memory", memory_value));
+                    installer_rows.push(Row::plain("Disk space", disk_value));
+                }
                 let step_rows = match plan {
                     Some(p) if !p.steps.is_empty() => p
                         .steps
@@ -1778,15 +1895,14 @@ impl App {
                         .collect(),
                     _ => vec![Row::plain("", "no preview yet")],
                 };
-                let warning_rows: Vec<Row> = match plan {
-                    Some(p) if p.warnings.is_empty() => vec![Row::plain("", "none")],
-                    Some(p) => p
-                        .warnings
-                        .iter()
-                        .map(|w| Row::plain("warning", w.clone()))
-                        .collect(),
-                    None => vec![Row::plain("", "none")],
-                };
+                let warning_rows: Vec<Row> = plan
+                    .map(|p| {
+                        p.warnings
+                            .iter()
+                            .map(|w| Row::plain("warning", w.clone()).with_tone(Tone::Warn))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let can_install = plan.is_some_and(|p| p.can_install);
                 let resumable = plan.is_some_and(|p| p.resumable);
                 let install_label = if !can_install {
@@ -1796,33 +1912,39 @@ impl App {
                 } else {
                     "download and install"
                 };
-                vec![
-                    Section {
-                        title: "INSTALLER",
-                        rows: installer_rows,
-                    },
-                    Section {
+                let mut action_rows = vec![
+                    Row::action("install", install_label, "install_run"),
+                    Row::action("browse", "choose install folder", "install_pick_target"),
+                ];
+                if advanced {
+                    action_rows.push(Row::action("preview", "refresh preview", "install_refresh"));
+                    action_rows.push(Row::action(
+                        "cleanup",
+                        "clean up interrupted install",
+                        "install_cleanup",
+                    ));
+                }
+                let mut out = vec![Section {
+                    title: "INSTALLER",
+                    rows: installer_rows,
+                }];
+                if advanced {
+                    out.push(Section {
                         title: "PREVIEW",
                         rows: step_rows,
-                    },
-                    Section {
+                    });
+                }
+                if !warning_rows.is_empty() {
+                    out.push(Section {
                         title: "WARNINGS",
                         rows: warning_rows,
-                    },
-                    Section {
-                        title: "ACTIONS",
-                        rows: vec![
-                            Row::action("browse", "choose install folder", "install_pick_target"),
-                            Row::action("preview", "refresh preview", "install_refresh"),
-                            Row::action("install", install_label, "install_run"),
-                            Row::action(
-                                "cleanup",
-                                "clean up interrupted install",
-                                "install_cleanup",
-                            ),
-                        ],
-                    },
-                ]
+                    });
+                }
+                out.push(Section {
+                    title: "ACTIONS",
+                    rows: action_rows,
+                });
+                out
             }
             View::Import => {
                 let editing_target = matches!(
@@ -1836,27 +1958,43 @@ impl App {
                 } else {
                     self.import_target.clone()
                 };
+                let source_kind = self.import_source_kind();
                 let source_shown = if self.import_source.trim().is_empty() {
-                    "(choose a server folder or ZIP archive)".into()
+                    "(nothing selected)".into()
                 } else {
                     self.import_source.clone()
                 };
                 let plan = self.import_plan.as_ref();
-                let mut import_rows = vec![
-                    Row::plain("Source", source_shown),
-                    Row::action("Destination", target_shown, "import_target"),
+                let advanced = self.is_advanced(View::Import);
+
+                let mut source_rows = vec![
+                    Row::plain("Type", source_kind),
+                    Row::plain("Path", source_shown),
                 ];
+                if self.import_source.trim().is_empty() {
+                    source_rows.push(Row::muted(
+                        "tip",
+                        "choose a server folder or ZIP archive to start",
+                    ));
+                    source_rows.push(Row::muted("note", "the source is never modified"));
+                }
+                let mut destination_rows =
+                    vec![Row::action("Path", target_shown, "import_pick_target")];
+                if self.import_target.trim().is_empty() {
+                    destination_rows.push(Row::muted("tip", "an empty or new folder is required"));
+                }
+
+                let mut preview_rows: Vec<Row> = Vec::new();
                 if let Some(p) = plan {
-                    import_rows.push(Row::plain(
-                        "Type",
-                        if p.is_archive {
-                            "ZIP archive"
+                    preview_rows.push(Row::plain(
+                        "Software",
+                        if p.software.is_empty() {
+                            "unknown".into()
                         } else {
-                            "server folder"
+                            p.software.clone()
                         },
                     ));
-                    import_rows.push(Row::plain("Software", p.software.clone()));
-                    import_rows.push(Row::plain(
+                    preview_rows.push(Row::plain(
                         "Minecraft",
                         p.mc_version.clone().unwrap_or_else(|| "unknown".into()),
                     ));
@@ -1876,10 +2014,17 @@ impl App {
                         },
                         None => "version unknown".into(),
                     };
-                    import_rows.push(Row::plain("Java", java));
-                    import_rows.push(Row::plain("Mods", p.mods.to_string()));
-                    import_rows.push(Row::plain("Plugins", p.plugins.to_string()));
-                    import_rows.push(Row::plain(
+                    preview_rows.push(Row::plain("Java", java).with_tone(match p.java_required {
+                        Some(required) if p.java_detected.is_some_and(|d| d < required) => {
+                            Tone::Warn
+                        }
+                        _ => Tone::Normal,
+                    }));
+                    if advanced {
+                        preview_rows.push(Row::plain("Mods", p.mods.to_string()));
+                        preview_rows.push(Row::plain("Plugins", p.plugins.to_string()));
+                    }
+                    preview_rows.push(Row::plain(
                         "Size",
                         format!(
                             "{} file(s) · {}",
@@ -1887,9 +2032,19 @@ impl App {
                             backups::human_size(p.total_bytes)
                         ),
                     ));
+                } else {
+                    preview_rows.push(Row::muted(
+                        "",
+                        if self.import_source.trim().is_empty() {
+                            "no source scanned yet"
+                        } else {
+                            "choose a destination to scan the source"
+                        },
+                    ));
                 }
+
                 let dim_rows: Vec<Row> = match plan {
-                    Some(p) => p
+                    Some(p) if !p.dimensions.is_empty() => p
                         .dimensions
                         .iter()
                         .map(|d| {
@@ -1905,73 +2060,117 @@ impl App {
                                     "not present".into()
                                 },
                             )
+                            .with_tone(if d.exists {
+                                Tone::Normal
+                            } else {
+                                Tone::Muted
+                            })
                         })
                         .collect(),
-                    None => vec![Row::plain("", "no source scanned yet")],
+                    Some(_) => vec![Row::muted("", "no world dimensions found")],
+                    None => vec![Row::muted("", "scan the source to see dimensions")],
                 };
                 let missing_rows: Vec<Row> = match plan {
                     Some(p) if p.missing.is_empty() => vec![Row::plain("", "none")],
                     Some(p) => p
                         .missing
                         .iter()
-                        .map(|m| Row::plain("missing", m.clone()))
+                        .map(|m| Row::plain("missing", m.clone()).with_tone(Tone::Warn))
                         .collect(),
-                    None => vec![Row::plain("", "none")],
+                    None => vec![Row::muted("", "not scanned yet")],
                 };
                 let mut warning_rows: Vec<Row> = Vec::new();
                 if let Some(err) = &self.import_error {
-                    warning_rows.push(Row::plain("error", err.clone()));
+                    warning_rows.push(Row::plain("error", err.clone()).with_tone(Tone::Error));
                 }
                 if let Some(p) = plan {
                     for b in &p.blocking {
-                        warning_rows.push(Row::plain("blocked", b.clone()));
+                        warning_rows.push(Row::plain("blocked", b.clone()).with_tone(Tone::Error));
                     }
                     for w in &p.warnings {
-                        warning_rows.push(Row::plain("warning", w.clone()));
+                        warning_rows.push(Row::plain("warning", w.clone()).with_tone(Tone::Warn));
                     }
                 }
-                if warning_rows.is_empty() {
-                    warning_rows.push(Row::plain("", "none"));
+                if warning_rows.is_empty() && plan.is_some() {
+                    warning_rows.push(Row::muted("", "none"));
                 }
-                let import_label = match plan {
-                    Some(p) if p.can_import => "import copy",
-                    Some(_) => "fix issues to import",
-                    None => "import copy",
+
+                let mut status_rows: Vec<Row> = Vec::new();
+                if self.import_busy {
+                    status_rows.push(Row::plain("importing", "copying files in background…"));
+                }
+                if !self.import_status.is_empty() {
+                    let tone = if self.import_status.starts_with("error") {
+                        Tone::Error
+                    } else {
+                        Tone::Ok
+                    };
+                    status_rows.push(
+                        Row::plain("last import", self.import_status.clone()).with_tone(tone),
+                    );
+                }
+
+                let import_row = if self.import_busy {
+                    Row::disabled("import", "importing…")
+                } else {
+                    match plan {
+                        Some(p) if p.can_import => {
+                            Row::action("import", "import copy", "import_run")
+                                .with_tone(Tone::Primary)
+                        }
+                        Some(_) => Row::disabled("import", "unavailable · fix blockers first"),
+                        None => Row::disabled("import", "choose source and destination first"),
+                    }
                 };
-                vec![
+                let mut out = vec![
                     Section {
-                        title: "IMPORT",
-                        rows: import_rows,
+                        title: "SOURCE",
+                        rows: source_rows,
                     },
                     Section {
+                        title: "DESTINATION",
+                        rows: destination_rows,
+                    },
+                    Section {
+                        title: "PREVIEW",
+                        rows: preview_rows,
+                    },
+                ];
+                if advanced {
+                    out.push(Section {
                         title: "DIMENSIONS",
                         rows: dim_rows,
-                    },
-                    Section {
+                    });
+                    out.push(Section {
                         title: "MISSING FILES",
                         rows: missing_rows,
-                    },
-                    Section {
+                    });
+                }
+                if !warning_rows.is_empty() || plan.is_some() {
+                    out.push(Section {
                         title: "WARNINGS",
                         rows: warning_rows,
-                    },
-                    Section {
-                        title: "ACTIONS",
-                        rows: vec![
-                            Row::action("folder", "choose server folder", "import_pick_folder"),
-                            Row::action("archive", "choose ZIP archive", "import_pick_zip"),
-                            Row::action(
-                                "browse",
-                                "choose destination folder",
-                                "import_pick_target",
-                            ),
-                            Row::action("preview", "refresh preview", "import_refresh"),
-                            Row::action("import", import_label, "import_run"),
-                        ],
-                    },
-                ]
+                    });
+                }
+                if !status_rows.is_empty() {
+                    out.push(Section {
+                        title: "STATUS",
+                        rows: status_rows,
+                    });
+                }
+                let action_rows = vec![
+                    import_row,
+                    Row::action("folder", "choose server folder", "import_pick_folder"),
+                    Row::action("archive", "choose ZIP archive", "import_pick_zip"),
+                ];
+                out.push(Section {
+                    title: "ACTIONS",
+                    rows: action_rows,
+                });
+                out
             }
             View::Updates => {
+                let advanced = self.is_advanced(View::Updates);
                 let mut status_rows: Vec<Row> = Vec::new();
                 if self.srv_update_checking {
                     status_rows.push(Row::plain(
@@ -1980,14 +2179,16 @@ impl App {
                     ));
                 }
                 if let Some(plan) = &self.srv_update_plan {
-                    status_rows.push(Row::plain(
-                        "checked",
-                        if plan.checked.is_empty() {
-                            "just now".into()
-                        } else {
-                            plan.checked.clone()
-                        },
-                    ));
+                    if advanced {
+                        status_rows.push(Row::plain(
+                            "checked",
+                            if plan.checked.is_empty() {
+                                "just now".into()
+                            } else {
+                                plan.checked.clone()
+                            },
+                        ));
+                    }
                     status_rows.push(Row::plain("software", plan.server.software.clone()));
                     status_rows.push(Row::plain("installed", plan.server.installed.clone()));
                     status_rows.push(Row::plain(
@@ -1999,7 +2200,7 @@ impl App {
                         },
                     ));
                     status_rows.push(Row::plain("status", plan.server.status.clone()));
-                    if !plan.server.note.is_empty() {
+                    if advanced && !plan.server.note.is_empty() {
                         status_rows.push(Row::plain("note", plan.server.note.clone()));
                     }
                 } else if !self.srv_update_checking {
@@ -2079,41 +2280,55 @@ impl App {
                     Row::action("test", "test update on a copy", "srv_update_test"),
                     Row::action("apply", "apply update (backup first)", "srv_update_apply"),
                 ];
-                if self.srv_update_backups.is_empty() {
+                if advanced && self.srv_update_backups.is_empty() {
                     action_rows.push(Row::plain(
                         "rollback",
                         "apply an update first to create a rollback point",
                     ));
                 }
-                vec![
-                    Section {
-                        title: "STATUS",
-                        rows: status_rows,
-                    },
-                    Section {
+                let has_errors = self
+                    .srv_update_plan
+                    .as_ref()
+                    .is_some_and(|p| !p.errors.is_empty());
+                let mut out = vec![Section {
+                    title: "STATUS",
+                    rows: status_rows,
+                }];
+                if self.srv_update_plan.is_some() {
+                    out.push(Section {
                         title: "PLANNED CHANGES",
                         rows: change_rows,
-                    },
-                    Section {
+                    });
+                }
+                // Mod-level detail is technical; Basic keeps the summary count
+                // in the header and skips the long per-mod list.
+                if advanced {
+                    out.push(Section {
                         title: "MODS",
                         rows: mod_rows,
-                    },
-                    Section {
+                    });
+                }
+                if has_errors {
+                    out.push(Section {
                         title: "ISSUES",
                         rows: error_rows,
-                    },
-                    Section {
+                    });
+                }
+                if !self.srv_update_backups.is_empty() {
+                    out.push(Section {
                         title: "UPDATE BACKUPS",
                         rows: backup_rows,
-                    },
-                    Section {
-                        title: "ACTIONS",
-                        rows: action_rows,
-                    },
-                ]
+                    });
+                }
+                out.push(Section {
+                    title: "ACTIONS",
+                    rows: action_rows,
+                });
+                out
             }
             View::Maintenance => {
                 let now = schedule::now_secs();
+                let advanced = self.is_advanced(View::Maintenance);
                 let mut schedule_rows: Vec<Row> = Vec::new();
                 for kind in schedule::Kind::ALL {
                     let task = self.schedule.task(kind);
@@ -2132,32 +2347,36 @@ impl App {
                         "paused".into()
                     };
                     schedule_rows.push(Row::plain(format!("{} · next", kind.label()), next));
-                    let last = if task.last_run == 0 {
-                        if task.last_status.is_empty() {
-                            "never".into()
+                    if advanced {
+                        let last = if task.last_run == 0 {
+                            if task.last_status.is_empty() {
+                                "never".into()
+                            } else {
+                                format!("{} · {}", task.last_status, task.last_result)
+                            }
                         } else {
-                            format!("{} · {}", task.last_status, task.last_result)
-                        }
-                    } else {
-                        format!(
-                            "{} · {} · {}",
-                            schedule::format_epoch(task.last_run),
-                            task.last_status,
-                            task.last_result
-                        )
-                    };
-                    schedule_rows.push(Row::plain(format!("{} · last", kind.label()), last));
+                            format!(
+                                "{} · {} · {}",
+                                schedule::format_epoch(task.last_run),
+                                task.last_status,
+                                task.last_result
+                            )
+                        };
+                        schedule_rows.push(Row::plain(format!("{} · last", kind.label()), last));
+                    }
                 }
-                schedule_rows.push(Row::dropdown(
-                    "restart warning",
-                    schedule::warn_label(self.schedule.restarts.warn_seconds),
-                    "sched_warn",
-                ));
-                schedule_rows.push(Row::dropdown(
-                    "players online",
-                    schedule::policy_label(self.schedule.policy, self.schedule.defer_minutes),
-                    "sched_policy",
-                ));
+                if advanced {
+                    schedule_rows.push(Row::dropdown(
+                        "restart warning",
+                        schedule::warn_label(self.schedule.restarts.warn_seconds),
+                        "sched_warn",
+                    ));
+                    schedule_rows.push(Row::dropdown(
+                        "players online",
+                        schedule::policy_label(self.schedule.policy, self.schedule.defer_minutes),
+                        "sched_policy",
+                    ));
+                }
                 let next_summary = match self.schedule.next_task() {
                     Some((kind, at)) => format!(
                         "{} {} ({})",
@@ -2173,6 +2392,15 @@ impl App {
                 } else {
                     Row::action("resume", "resume all maintenance", "sched_resume")
                 };
+                let mut actions = vec![
+                    Row::action("backup", "run backup now", "sched_run:backup"),
+                    Row::action("restart", "run restart now", "sched_run:restart"),
+                    Row::action("cleanup", "run cleanup now", "sched_run:cleanup"),
+                    pause_row,
+                ];
+                if advanced {
+                    actions.push(Row::action("reload", "reload schedule", "sched_reload"));
+                }
                 vec![
                     Section {
                         title: "SCHEDULE",
@@ -2180,17 +2408,12 @@ impl App {
                     },
                     Section {
                         title: "ACTIONS",
-                        rows: vec![
-                            Row::action("backup", "run backup now", "sched_run:backup"),
-                            Row::action("restart", "run restart now", "sched_run:restart"),
-                            Row::action("cleanup", "run cleanup now", "sched_run:cleanup"),
-                            pause_row,
-                            Row::action("reload", "reload schedule", "sched_reload"),
-                        ],
+                        rows: actions,
                     },
                 ]
             }
             View::Settings => {
+                let advanced = self.is_advanced(View::Settings);
                 let profile_rows = {
                     let (active, names): (String, Vec<String>) = {
                         let cfg = self.cfg();
@@ -2224,6 +2447,19 @@ impl App {
                     }
                     rows
                 };
+                let cfg = self.cfg();
+                let mut server_rows = vec![
+                    Row::action("Server folder", cfg.server_dir.clone(), "set_server_dir"),
+                    Row::action("Java binary", cfg.java.clone(), "set_java"),
+                ];
+                if advanced {
+                    server_rows.push(Row::action(
+                        "JVM arguments",
+                        cfg.jvm_args.clone(),
+                        "set_jvm_args",
+                    ));
+                }
+                server_rows.push(Row::dropdown("Server jar", cfg.jar.clone(), "set_jar"));
                 let mut sections = vec![
                     Section {
                         title: "PROFILES",
@@ -2231,67 +2467,43 @@ impl App {
                     },
                     Section {
                         title: "SERVER",
-                        rows: vec![
-                            Row::action(
-                                "Server folder",
-                                self.cfg().server_dir.clone(),
-                                "set_server_dir",
-                            ),
-                            Row::action("Java binary", self.cfg().java.clone(), "set_java"),
-                            Row::action(
-                                "JVM arguments",
-                                self.cfg().jvm_args.clone(),
-                                "set_jvm_args",
-                            ),
-                            Row::dropdown("Server jar", self.cfg().jar.clone(), "set_jar"),
-                        ],
+                        rows: server_rows,
                     },
                     Section {
+                        title: "APPEARANCE",
+                        rows: vec![
+                            Row::dropdown("Theme", self.palette.clone(), "theme"),
+                            Row::dropdown("Icons", cfg.ui_icons.clone(), "icons"),
+                        ],
+                    },
+                ];
+                if advanced {
+                    sections.push(Section {
                         title: "SESSION",
                         rows: vec![
                             Row::action(
                                 "tmux session",
-                                self.cfg().tmux_session.clone(),
+                                cfg.tmux_session.clone(),
                                 "set_tmux_session",
                             ),
-                            Row::action("Ping host", self.cfg().ping_host.clone(), "set_ping_host"),
-                            Row::action(
-                                "Ping port",
-                                self.cfg().ping_port.to_string(),
-                                "set_ping_port",
-                            ),
-                            Row::dropdown(
-                                "Console mode",
-                                self.cfg().console_mode.clone(),
-                                "set_mode",
-                            ),
+                            Row::action("Ping host", cfg.ping_host.clone(), "set_ping_host"),
+                            Row::action("Ping port", cfg.ping_port.to_string(), "set_ping_port"),
+                            Row::dropdown("Console mode", cfg.console_mode.clone(), "set_mode"),
                         ],
-                    },
-                    Section {
-                        title: "BACKUPS & UI",
+                    });
+                    sections.push(Section {
+                        title: "BACKUPS",
                         rows: vec![
-                            Row::action(
-                                "Backup folder",
-                                self.cfg().backup_dir.clone(),
-                                "set_backup_dir",
-                            ),
-                            Row::dropdown(
-                                "Backups to keep",
-                                self.cfg().backup_keep.to_string(),
-                                "keep",
-                            ),
-                            Row::dropdown("Theme", self.palette.clone(), "theme"),
-                            Row::dropdown("Icons", self.cfg().ui_icons.clone(), "icons"),
+                            Row::action("Backup folder", cfg.backup_dir.clone(), "set_backup_dir"),
+                            Row::dropdown("Backups to keep", cfg.backup_keep.to_string(), "keep"),
                         ],
-                    },
-                    Section {
-                        title: "ACTIONS",
-                        rows: vec![
-                            Row::action("save", "save settings", "save"),
-                            Row::action("reset", "reset to detected defaults", "reset"),
-                        ],
-                    },
-                ];
+                    });
+                }
+                drop(cfg);
+                sections.push(Section {
+                    title: "ACTIONS",
+                    rows: vec![Row::action("reset", "reset all settings…", "reset")],
+                });
                 if let Some(section) = sections.iter_mut().find(|s| s.title == "ACTIONS") {
                     // One situational row: check -> checking -> update/retry.
                     let update_row = if self.update_checking {
@@ -2536,14 +2748,7 @@ impl App {
                 self.input_cursor = None;
                 self.input = InputTarget::Field("import:target".into());
             }
-            Some("advanced_toggle") => {
-                // A switch, not a popup: toggle inline so all rows stay visible.
-                self.show_advanced = !self.show_advanced;
-                self.notify(format!(
-                    "advanced  {}",
-                    if self.show_advanced { "on" } else { "off" }
-                ));
-            }
+            Some("advanced_toggle") => self.toggle_advanced(),
             Some("doctor_rerun") => {
                 let checks = compute_doctor(&self.cfg());
                 self.doctor = checks;
@@ -2817,6 +3022,7 @@ impl App {
                 self.notify("mods rescanned");
             }
             "console" => self.goto(View::Console),
+            "setup_view" => self.goto(View::Setup),
             "scan" => self.refresh_agents(),
             "crash_analyze" => {
                 let findings = crash::analyze(&self.cfg());
@@ -2991,13 +3197,7 @@ impl App {
                 });
                 self.notify("testing connection…");
             }
-            "advanced_toggle" => {
-                self.show_advanced = !self.show_advanced;
-                self.notify(format!(
-                    "advanced  {}",
-                    if self.show_advanced { "on" } else { "off" }
-                ));
-            }
+            "advanced_toggle" => self.toggle_advanced(),
             "save" => {
                 let result = { self.cfg().save() };
                 self.notify(match result {
@@ -3006,24 +3206,11 @@ impl App {
                 });
             }
             "reset" => {
-                let theme = self.palette.clone();
-                let icons = self.cfg().ui_icons.clone();
-                let cfg = Config {
-                    ui_theme: theme,
-                    ui_icons: icons,
-                    ..Default::default()
-                };
-                let _ = cfg.save();
-                let (props, doctor) = {
-                    let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
-                    *guard = cfg;
-                    let props = core::read_properties(&guard).into_iter().collect();
-                    let doctor = compute_doctor(&guard);
-                    (props, doctor)
-                };
-                self.props = props;
-                self.doctor = doctor;
-                self.notify("settings reset");
+                self.confirm = Some((
+                    "Reset all settings to detected defaults? Unsaved server and backup paths will be lost."
+                        .into(),
+                    "reset".into(),
+                ));
             }
             "restore" => {
                 let action_count = self.sections().first().map(|s| s.rows.len()).unwrap_or(0);
@@ -3238,7 +3425,26 @@ impl App {
             self.dirty = true;
             return;
         }
-        if action == "install_confirm" {
+        if action == "reset" {
+            let theme = self.palette.clone();
+            let icons = self.cfg().ui_icons.clone();
+            let cfg = Config {
+                ui_theme: theme,
+                ui_icons: icons,
+                ..Default::default()
+            };
+            let _ = cfg.save();
+            let (props, doctor) = {
+                let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+                *guard = cfg;
+                let props = core::read_properties(&guard).into_iter().collect();
+                let doctor = compute_doctor(&guard);
+                (props, doctor)
+            };
+            self.props = props;
+            self.doctor = doctor;
+            self.notify("settings reset");
+        } else if action == "install_confirm" {
             self.start_install();
         } else if action == "import_confirm" {
             self.start_import();
@@ -3451,7 +3657,7 @@ impl App {
             self.goto(v);
             return;
         }
-        if self.view == View::Props
+        if supports_advanced(self.view)
             && self
                 .advanced_rect
                 .is_some_and(|r| pos.y == r.y && pos.x >= r.x && pos.x < r.x + r.width)
@@ -3645,7 +3851,7 @@ impl App {
                 self.dirty = true;
             }
             KeyCode::Enter => self.activate(),
-            KeyCode::Char('a') if self.view == View::Props => self.action("advanced_toggle"),
+            KeyCode::Char('a') if supports_advanced(self.view) => self.action("advanced_toggle"),
             KeyCode::Char('a') if self.view == View::Setup => self.action("autodetect"),
             KeyCode::Tab if self.view == View::Console => self.complete_command(),
             KeyCode::Char('r') if self.view == View::Backups => self.action("backup_new"),
@@ -3728,6 +3934,18 @@ impl App {
             &self.install_version,
             &self.install_target,
         ));
+    }
+
+    /// Human-readable source type, available before a full scan runs.
+    fn import_source_kind(&self) -> &'static str {
+        let source = self.import_source.trim().to_ascii_lowercase();
+        if source.is_empty() {
+            "not selected"
+        } else if source.ends_with(".zip") {
+            "ZIP archive"
+        } else {
+            "server folder"
+        }
     }
 
     fn refresh_import_plan(&mut self) {
@@ -3866,6 +4084,10 @@ impl App {
     }
 
     fn start_import(&mut self) {
+        if self.import_busy {
+            self.notify("an import is already running");
+            return;
+        }
         let Some(plan) = self.import_plan.clone() else {
             self.notify("choose a source and destination first");
             return;
@@ -3874,6 +4096,8 @@ impl App {
             self.notify("fix the blocking issues before importing");
             return;
         }
+        self.import_busy = true;
+        self.import_status.clear();
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let source = plan.source.clone();
@@ -4682,6 +4906,13 @@ impl App {
                     self.dirty = true;
                 }
                 Msg::ProfileReady(result) => {
+                    if self.import_busy {
+                        self.import_busy = false;
+                        self.import_status = match &result {
+                            Ok(msg) => msg.clone(),
+                            Err(e) => format!("error: {}", e),
+                        };
+                    }
                     match result {
                         Ok(msg) => {
                             self.after_profile_switch();
@@ -5101,14 +5332,13 @@ pub fn run(mut app: App, mut terminal: Term) -> std::io::Result<()> {
         thread::spawn(move || {
             loop {
                 thread::sleep(Duration::from_secs(5));
-                let (message, updated) = {
-                    let guard = tick_cfg.read().unwrap_or_else(|e| e.into_inner());
-                    let message = schedule::tick(&guard);
-                    let updated = message.as_ref().map(|_| schedule::load(&guard));
-                    (message, updated)
-                };
-                if let Some(schedule) = updated {
-                    let _ = tick_tx.send(Msg::Schedule(Box::new(schedule), message));
+                // Run against a snapshot so a long backup/restart never holds
+                // the config lock the UI needs.
+                let cfg_now = tick_cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let message = schedule::tick(&cfg_now);
+                if let Some(message) = message {
+                    let updated = schedule::load(&cfg_now);
+                    let _ = tick_tx.send(Msg::Schedule(Box::new(updated), Some(message)));
                 }
             }
         });
@@ -5240,6 +5470,7 @@ fn cursor_chip(text: &str, cursor: Option<usize>, max: usize) -> String {
 fn render(f: &mut Frame, app: &mut App) {
     let c = Colors::new(app.theme());
     let area = f.area();
+    app.advanced_rect = None;
     f.render_widget(Block::default().style(Style::new().bg(c.background)), area);
     let shell = Layout::vertical([
         Constraint::Length(1),
@@ -5248,7 +5479,16 @@ fn render(f: &mut Frame, app: &mut App) {
     ])
     .split(area);
     render_header(f, app, shell[0], &c);
-    let body = Layout::horizontal([Constraint::Length(26), Constraint::Min(0)]).split(shell[1]);
+    // Narrow terminals get a slimmer sidebar so the content keeps room.
+    let sidebar_w = if area.width >= 80 {
+        26
+    } else if area.width >= 60 {
+        22
+    } else {
+        18
+    };
+    let body =
+        Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(0)]).split(shell[1]);
     render_sidebar(f, app, body[0], &c);
     match app.view {
         View::Dash => render_dashboard(f, app, body[1], &c),
@@ -5290,7 +5530,7 @@ fn render(f: &mut Frame, app: &mut App) {
                 .style(
                     Style::new()
                         .bg(c.panel)
-                        .fg(c.success)
+                        .fg(toast_color(&app.toast, &c))
                         .add_modifier(Modifier::BOLD),
                 ),
             rect,
@@ -5358,7 +5598,10 @@ fn render_header(f: &mut Frame, app: &App, area: Rect, c: &Colors) {
 
     let mut spans = vec![
         Span::styled(format!(" {} ", app.icon("server")), bold(c.accent)),
-        Span::styled(fit(server_name, 28), bold(c.foreground)),
+        Span::styled(
+            fit(server_name, (area.width as usize / 3).max(8)),
+            bold(c.foreground),
+        ),
         Span::styled("   ", style(c.muted)),
         Span::styled(
             format!("{} ", app.icon(if online { "online" } else { "offline" })),
@@ -5406,18 +5649,35 @@ fn render_header(f: &mut Frame, app: &App, area: Rect, c: &Colors) {
 fn nav_group(view: View) -> &'static str {
     match view {
         View::Dash | View::Console | View::Players | View::Agents | View::Logs => "main",
-        View::Backups
-        | View::Mods
-        | View::Props
-        | View::Doctor
-        | View::Crash
-        | View::World
-        | View::Install
-        | View::Import
-        | View::Updates
-        | View::Maintenance => "server",
+        View::World | View::Mods | View::Props | View::Backups => "server",
+        View::Doctor | View::Crash => "diagnostics",
+        View::Install | View::Import | View::Updates | View::Maintenance => "lifecycle",
         View::Settings | View::Setup => "system",
     }
+}
+
+/// Pages complex enough to offer a Basic/Advanced split. The toggle is
+/// remembered per page, so opening advanced Properties does not expose
+/// advanced controls everywhere else.
+fn supports_advanced(view: View) -> bool {
+    matches!(
+        view,
+        View::Props
+            | View::Backups
+            | View::Mods
+            | View::World
+            | View::Install
+            | View::Import
+            | View::Updates
+            | View::Maintenance
+            | View::Settings
+    )
+}
+
+/// One rendered line of the sidebar navigation.
+enum NavLine {
+    Heading(&'static str),
+    Item(View, &'static str, &'static str),
 }
 
 fn render_sidebar(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
@@ -5462,81 +5722,108 @@ fn render_sidebar(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     );
 
     app.nav_rects.clear();
-    let compact = area.height < 26;
-    let mut y = area.y + 4;
+
+    // Flat list of group headings and items, then scrolled just enough to keep
+    // the active page visible when the terminal is short.
+    let mut lines: Vec<NavLine> = Vec::new();
     let mut last_group = "";
-    for (view, label, key) in NAV.iter() {
-        let group = nav_group(*view);
+    for &(view, label, key) in NAV {
+        let group = nav_group(view);
         if group != last_group {
-            if !last_group.is_empty() && !compact {
-                y += 1;
-            }
-            let active_group = NAV
-                .iter()
-                .any(|(v, _, _)| nav_group(*v) == group && *v == app.view);
-            let heading_style = if active_group {
-                Style::new()
-                    .bg(c.surface)
-                    .fg(c.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::new().bg(c.surface).fg(c.muted)
-            };
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(group, heading_style)))
-                    .style(Style::new().bg(c.surface)),
-                Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1),
-            );
-            y += 1;
+            lines.push(NavLine::Heading(group));
             last_group = group;
         }
-        let active = *view == app.view;
-        let rect = Rect::new(area.x + 1, y, area.width.saturating_sub(2), 1);
-        let base = Style::new().bg(if active { c.background } else { c.surface });
-        if active {
-            f.render_widget(Paragraph::new(" ").style(base), rect);
+        lines.push(NavLine::Item(view, label, key));
+    }
+    let available = area.height.saturating_sub(4) as usize;
+    let active_index = lines
+        .iter()
+        .position(|line| matches!(line, NavLine::Item(view, ..) if *view == app.view));
+    let start = match active_index {
+        Some(i) if available > 0 && i >= available => i + 1 - available,
+        _ => 0,
+    };
+    let start = start.min(lines.len().saturating_sub(available));
+
+    // On very narrow sidebars the shortcut column gives way to labels.
+    let show_keys = area.width >= 20;
+    for (y, line) in (area.y + 4..).zip(lines.into_iter().skip(start).take(available)) {
+        match line {
+            NavLine::Heading(group) => {
+                let active_group = NAV
+                    .iter()
+                    .any(|(v, _, _)| nav_group(*v) == group && *v == app.view);
+                let heading_style = if active_group {
+                    Style::new()
+                        .bg(c.surface)
+                        .fg(c.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().bg(c.surface).fg(c.muted)
+                };
+                let title = format!(" {} ", group);
+                let rule =
+                    (area.width.saturating_sub(4) as usize).saturating_sub(title.chars().count());
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(title, heading_style),
+                        Span::styled("─".repeat(rule), style(c.panel)),
+                    ]))
+                    .style(Style::new().bg(c.surface)),
+                    Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1),
+                );
+            }
+            NavLine::Item(view, label, key) => {
+                let active = view == app.view;
+                let rect = Rect::new(area.x + 1, y, area.width.saturating_sub(2), 1);
+                let base = Style::new().bg(if active { c.background } else { c.surface });
+                if active {
+                    f.render_widget(Paragraph::new(" ").style(base), rect);
+                }
+                let label_cap = rect.width.saturating_sub(if show_keys { 7 } else { 3 }) as usize;
+                let content = Rect::new(rect.x, y, rect.width.saturating_sub(3), 1);
+                let line = Line::from(vec![
+                    Span::styled(
+                        if active { "▌" } else { " " },
+                        bold(if active { c.accent } else { c.muted }),
+                    ),
+                    Span::styled(
+                        format!(" {} ", app.icon(label_to_icon(label))),
+                        if active {
+                            bold(c.accent)
+                        } else {
+                            style(c.muted)
+                        },
+                    ),
+                    Span::styled(
+                        fit(label, label_cap),
+                        if active {
+                            bold(c.foreground)
+                        } else {
+                            style(c.muted)
+                        },
+                    ),
+                ]);
+                f.render_widget(Paragraph::new(line).style(base), content);
+                if show_keys {
+                    let key_rect = Rect::new(rect.x + rect.width.saturating_sub(3), y, 2, 1);
+                    f.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            key,
+                            if active {
+                                bold(c.accent)
+                            } else {
+                                style(c.muted)
+                            },
+                        )))
+                        .alignment(Alignment::Right)
+                        .style(base),
+                        key_rect,
+                    );
+                }
+                app.nav_rects.push((view, rect));
+            }
         }
-        let label_cap = rect.width.saturating_sub(7) as usize;
-        let content = Rect::new(rect.x, y, rect.width.saturating_sub(3), 1);
-        let line = Line::from(vec![
-            Span::styled(
-                if active { "▏" } else { " " },
-                bold(if active { c.accent } else { c.muted }),
-            ),
-            Span::styled(
-                format!(" {} ", app.icon(label_to_icon(label))),
-                if active {
-                    bold(c.accent)
-                } else {
-                    style(c.muted)
-                },
-            ),
-            Span::styled(
-                fit(*label, label_cap),
-                if active {
-                    bold(c.foreground)
-                } else {
-                    style(c.muted)
-                },
-            ),
-        ]);
-        f.render_widget(Paragraph::new(line).style(base), content);
-        let key_rect = Rect::new(rect.x + rect.width.saturating_sub(3), y, 2, 1);
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                *key,
-                if active {
-                    bold(c.accent)
-                } else {
-                    style(c.muted)
-                },
-            )))
-            .alignment(Alignment::Right)
-            .style(base),
-            key_rect,
-        );
-        app.nav_rects.push((*view, rect));
-        y += 1;
     }
 }
 
@@ -5550,6 +5837,7 @@ fn label_to_icon(label: &str) -> &'static str {
         "Backups" => "backups",
         "Mods" => "mods",
         "Properties" => "props",
+        "App Settings" => "settings",
         "Doctor" => "doctor",
         "Crash" => "alert",
         "World" => "database",
@@ -5569,27 +5857,27 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect, c: &Colors) {
         View::Agents => {
             " ↑↓: move · Enter: copy URL / act · r: rescan · wheel: scroll · Ctrl+C: quit"
         }
-        View::Settings => " ↑↓: move · Enter: value ▾ · wheel: scroll · Ctrl+C: quit",
+        View::Settings => " ↑↓: move · Enter: value ▾ · a: advanced · wheel: scroll · Ctrl+C: quit",
         View::Backups => {
-            " ↑↓: move · Enter: restore · c: new backup · wheel: scroll · Ctrl+C: quit"
+            " ↑↓: move · Enter: act · c: new backup · a: advanced · wheel: scroll · Ctrl+C: quit"
         }
         View::Doctor => " ↑↓: move · Enter/r: rerun checks · wheel: scroll · Ctrl+C: quit",
         View::Crash => " ↑↓: move · Enter/r: re-analyze · wheel: scroll · Ctrl+C: quit",
-        View::World => " ↑↓: move · Enter/r: rescan · wheel: scroll · Ctrl+C: quit",
+        View::World => " ↑↓: move · Enter/r: rescan · a: advanced · wheel: scroll · Ctrl+C: quit",
         View::Install => {
-            " ↑↓: move · Enter: edit/browse/install · r: refresh · wheel: scroll · Ctrl+C: quit"
+            " ↑↓: move · Enter: edit/browse/install · r: refresh · a: advanced · wheel: scroll · Ctrl+C: quit"
         }
         View::Import => {
-            " ↑↓: move · Enter: browse/edit/import · r: refresh · wheel: scroll · Ctrl+C: quit"
+            " ↑↓: move · Enter: browse/edit/import · r: refresh · a: advanced · wheel: scroll · Ctrl+C: quit"
         }
         View::Updates => {
-            " ↑↓: move · Enter: check/test/apply/rollback · r: check · wheel: scroll · Ctrl+C: quit"
+            " ↑↓: move · Enter: check/test/apply/rollback · r: check · a: advanced · wheel: scroll · Ctrl+C: quit"
         }
         View::Maintenance => {
-            " ↑↓: move · Enter: change/run · r: reload · wheel: scroll · Ctrl+C: quit"
+            " ↑↓: move · Enter: change/run · r: reload · a: advanced · wheel: scroll · Ctrl+C: quit"
         }
         View::Setup => " ↑↓: move · Enter: run action · a: autodetect · wheel: scroll",
-        View::Mods => " ↑↓: move · e: toggle · d: delete · r: rescan · Ctrl+C: quit",
+        View::Mods => " ↑↓: move · e: toggle · d: delete · r: rescan · a: advanced · Ctrl+C: quit",
         View::Logs => " ↑↓: controls · Enter: open · wheel: scroll/pause · Ctrl+C: quit",
         _ => " ↑↓: move · Enter: open/act · wheel: scroll · Ctrl+T: theme · Ctrl+C: quit",
     };
@@ -6713,11 +7001,42 @@ fn render_logs(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
 
 /// Pinned switch at the top of Properties: reveals the less-known settings
 /// inline without leaving the tab.
+/// Toast tone follows the message: failures red, cautions amber, the rest green.
+fn toast_color(text: &str, c: &Colors) -> Color {
+    let low = text.to_ascii_lowercase();
+    if low.starts_with("error") || low.contains("failed") {
+        c.error
+    } else if low.contains("deferred")
+        || low.contains("skipped")
+        || low.starts_with("stop the server")
+        || low.starts_with("fix ")
+        || low.contains("no connection")
+    {
+        c.warning
+    } else {
+        c.success
+    }
+}
+
 fn sel_bar(c: &Colors, selected: bool) -> Span<'static> {
     Span::styled(
         if selected { " ▏" } else { "  " },
         bold(if selected { c.accent } else { c.muted }),
     )
+}
+
+/// Chips for actions that cannot run yet: visible, but plainly inactive.
+fn action_chip_style(c: &Colors, selected: bool, row: &Row) -> Style {
+    if row.action.is_none() {
+        Style::new().fg(c.muted)
+    } else if row.tone == Tone::Primary && !selected {
+        Style::new()
+            .bg(c.panel)
+            .fg(c.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        chip_style(c, selected)
+    }
 }
 
 fn chip_style(c: &Colors, selected: bool) -> Style {
@@ -6766,9 +7085,39 @@ fn page_header(
             header.push(Span::styled(text, st));
         }
     }
+    // Never let a long header spill past the content area: cut the last span
+    // with an ellipsis instead of letting the terminal clip it mid-word.
+    let header = clip_spans(header, area.width as usize);
     f.render_widget(Paragraph::new(Line::from(header)), parts[0]);
     render_divider(f, parts[1], c);
     parts[2]
+}
+
+/// Keep at most `width` cells of styled spans, ending the cut span with `…`.
+fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    let mut budget = width;
+    let mut out = Vec::new();
+    for span in spans {
+        if budget == 0 {
+            break;
+        }
+        let len = span.content.chars().count();
+        if len <= budget {
+            budget -= len;
+            out.push(span);
+        } else {
+            let text: String = span
+                .content
+                .chars()
+                .take(budget.saturating_sub(1))
+                .collect();
+            if budget > 0 {
+                out.push(Span::styled(format!("{}…", text), span.style));
+            }
+            budget = 0;
+        }
+    }
+    out
 }
 
 /// Render pre-built lines with selection-following scroll, clamping, and
@@ -6818,13 +7167,14 @@ fn form_lines(
     let mut lines: Vec<(Option<usize>, Line<'static>)> = Vec::new();
     let mut index = 0usize;
     for section in sections {
-        lines.push((
-            None,
-            Line::from(Span::styled(
-                format!(" {}", section.title.to_lowercase()),
-                bold(c.accent),
-            )),
-        ));
+        let title = section.title.to_lowercase();
+        let rule = width.saturating_sub(title.chars().count() + 3);
+        let mut heading = vec![Span::styled(format!(" {}", title), bold(c.muted))];
+        if rule > 4 {
+            heading.push(Span::styled(" ", style(c.muted)));
+            heading.push(Span::styled("─".repeat(rule - 1), style(c.panel)));
+        }
+        lines.push((None, Line::from(heading)));
         if section.title == "ACTIONS" {
             for row in &section.rows {
                 let i = index;
@@ -6834,7 +7184,7 @@ fn form_lines(
                     Some(i),
                     Line::from(vec![
                         Span::styled("  ", style(c.muted)),
-                        Span::styled(format!("[ {} ]", row.value), chip_style(c, sel)),
+                        Span::styled(format!("[ {} ]", row.value), action_chip_style(c, sel, row)),
                     ]),
                 ));
             }
@@ -6843,18 +7193,16 @@ fn form_lines(
                 let i = index;
                 index += 1;
                 let sel = i == selected;
+                let value_style = match (sel, row.tone) {
+                    (true, Tone::Normal) => bold(c.accent),
+                    (true, tone) => tone.style(c).add_modifier(Modifier::BOLD),
+                    (false, tone) => tone.style(c),
+                };
                 lines.push((
                     Some(i),
                     Line::from(vec![
                         sel_bar(c, sel),
-                        Span::styled(
-                            fit(row.value.clone(), width.saturating_sub(3)),
-                            if sel {
-                                bold(c.accent)
-                            } else {
-                                style(c.foreground)
-                            },
-                        ),
+                        Span::styled(fit(row.value.clone(), width.saturating_sub(3)), value_style),
                     ]),
                 ));
             }
@@ -6868,6 +7216,11 @@ fn form_lines(
                     value_w.saturating_sub(if row.dropdown { 3 } else { 0 }),
                 );
                 let padded = format!("{:>width$}", value, width = value_w);
+                let value_style = match (sel, row.tone) {
+                    (true, Tone::Normal) => bold(c.accent),
+                    (true, tone) => tone.style(c).add_modifier(Modifier::BOLD),
+                    (false, tone) => tone.style(c),
+                };
                 let mut spans = vec![
                     sel_bar(c, sel),
                     Span::styled(
@@ -6878,14 +7231,7 @@ fn form_lines(
                             style(c.muted)
                         },
                     ),
-                    Span::styled(
-                        padded,
-                        if sel {
-                            bold(c.accent)
-                        } else {
-                            style(c.foreground)
-                        },
-                    ),
+                    Span::styled(padded, value_style),
                 ];
                 if row.dropdown {
                     spans.push(Span::styled(
@@ -6896,9 +7242,66 @@ fn form_lines(
                 lines.push((Some(i), Line::from(spans)));
             }
         }
-        lines.push((None, Line::from("")));
+        if !std::ptr::eq(section, sections.last().unwrap()) {
+            lines.push((None, Line::from("")));
+        }
     }
     (lines, index)
+}
+
+/// Shared pinned switch for pages with a Basic/Advanced split. Drawn right
+/// below the page header so the control sits in the same place on every page.
+fn render_advanced_switch(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
+    let on = app.is_advanced(app.view);
+    let (mark, state, state_color) = if on {
+        ("[x]", "on", c.success)
+    } else {
+        ("[ ]", "off", c.muted)
+    };
+    let mut spans = vec![
+        Span::styled(" advanced", bold(c.accent)),
+        Span::styled(format!("   {} {}", mark, state), bold(state_color)),
+    ];
+    if area.width >= 40 {
+        spans.push(Span::styled(
+            if on {
+                "   showing all".to_string()
+            } else {
+                "   showing basic".to_string()
+            },
+            style(c.muted),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    app.advanced_rect = Some(area);
+}
+
+/// Standard scrollable form page: pinned header, optional Basic/Advanced
+/// switch, then the shared form rows. Every form page uses this so spacing,
+/// selection and scrolling stay identical.
+fn render_form_page(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    c: &Colors,
+    header: Vec<Span<'static>>,
+    right: Option<(String, Style)>,
+) {
+    let body = page_header(f, area, c, header, right);
+    let body = if supports_advanced(app.view) {
+        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(body);
+        render_advanced_switch(f, app, parts[0], c);
+        parts[1]
+    } else {
+        body
+    };
+    let sections = app.sections();
+    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
+    app.row_count = index;
+    if app.list_selected >= app.row_count {
+        app.list_selected = app.row_count.saturating_sub(1);
+    }
+    paint_lines(f, app, body, lines);
 }
 
 /// Backups — pinned header, action chips pinned under it, and the backup list
@@ -6910,6 +7313,7 @@ fn render_backups(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     let sections = app.sections();
     let action_rows: Vec<Row> = sections.first().map(|s| s.rows.clone()).unwrap_or_default();
     let backup_rows: Vec<Row> = sections.get(1).map(|s| s.rows.clone()).unwrap_or_default();
+    let storage_rows: Vec<Row> = sections.get(2).map(|s| s.rows.clone()).unwrap_or_default();
     let has_backups = !backups.is_empty();
 
     let mut header = vec![
@@ -6929,9 +7333,15 @@ fn render_backups(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         header,
         Some((format!("keep {} ", keep), bold(c.muted))),
     );
-    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(body);
-    let toolbar = parts[0];
-    let list_area = parts[1];
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .split(body);
+    render_advanced_switch(f, app, parts[0], c);
+    let toolbar = parts[1];
+    let list_area = parts[2];
 
     let mut lines: Vec<(Option<usize>, Line<'static>)> =
         vec![(None, Line::from(Span::styled(" backups", bold(c.accent))))];
@@ -6945,13 +7355,14 @@ fn render_backups(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
                 .map(|a| format!(" · {}", a))
                 .unwrap_or_default();
             let detail = format!("{}{}", row.value, age);
-            let detail_w = (area.width as usize).saturating_sub(row.label.chars().count() + 9);
+            let label = fit(row.label.clone(), (area.width as usize / 2).max(12));
+            let detail_w = (area.width as usize).saturating_sub(label.chars().count() + 9);
             lines.push((
                 Some(i),
                 Line::from(vec![
                     sel_bar(c, selected),
                     Span::styled(
-                        row.label.clone(),
+                        label,
                         if selected {
                             bold(c.foreground)
                         } else {
@@ -6980,11 +7391,56 @@ fn render_backups(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         ));
     }
 
-    app.row_count = action_rows.len() + if has_backups { backup_rows.len() } else { 0 };
+    let mut index = action_rows.len() + backup_rows.len();
+    if !storage_rows.is_empty() {
+        lines.push((None, Line::from("")));
+        lines.push((None, Line::from(Span::styled(" storage", bold(c.accent)))));
+        let label_w = (list_area.width as usize / 3).clamp(14, 32);
+        for row in &storage_rows {
+            let i = index;
+            index += 1;
+            let selected = i == app.list_selected;
+            let value = fit(
+                row.value.clone(),
+                (list_area.width as usize).saturating_sub(label_w + 8),
+            );
+            let value_style = match (selected, row.tone) {
+                (true, Tone::Normal) => bold(c.accent),
+                (true, tone) => tone.style(c).add_modifier(Modifier::BOLD),
+                (false, tone) => tone.style(c),
+            };
+            let mut spans = vec![
+                sel_bar(c, selected),
+                Span::styled(
+                    format!(" {:<label_w$}", fit(row.label.clone(), label_w)),
+                    if selected {
+                        bold(c.foreground)
+                    } else {
+                        style(c.muted)
+                    },
+                ),
+                Span::styled(value, value_style),
+            ];
+            if row.dropdown {
+                spans.push(Span::styled(
+                    " ▾",
+                    bold(if selected { c.accent } else { c.muted }),
+                ));
+            }
+            lines.push((Some(i), Line::from(spans)));
+        }
+    }
+
+    app.row_count = if storage_rows.is_empty() {
+        action_rows.len() + if has_backups { backup_rows.len() } else { 0 }
+    } else {
+        index
+    };
     if app.list_selected >= app.row_count {
         app.list_selected = app.row_count.saturating_sub(1);
     }
     if app.list_selected >= action_rows.len()
+        && app.list_selected < action_rows.len() + backup_rows.len()
         && let Some(backup) = backups.get(app.list_selected - action_rows.len())
     {
         app.selected_backup = Some(backup.name.clone());
@@ -6997,7 +7453,10 @@ fn render_backups(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     for (i, row) in action_rows.iter().enumerate() {
         let chip = format!("[ {} ]", row.value);
         let w = chip.chars().count() as u16;
-        spans.push(Span::styled(chip, chip_style(c, i == app.list_selected)));
+        spans.push(Span::styled(
+            chip,
+            action_chip_style(c, i == app.list_selected, row),
+        ));
         spans.push(Span::styled("  ", style(c.muted)));
         app.row_rects.push((i, Rect::new(x, toolbar.y, w, 1)));
         x = x.saturating_add(w + 2);
@@ -7048,8 +7507,14 @@ fn render_mods(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         format!("{} duplicate(s) · mods/ ", dupes)
     };
     let body = page_header(f, area, c, header, Some((right, bold(c.muted))));
-    // Search chip pinned above the list, clickable like a row.
-    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(body);
+    // Advanced switch, then the search chip, both pinned above the list.
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .split(body);
+    render_advanced_switch(f, app, parts[0], c);
     let icon = app.icon("search");
     let (text, active) = if app.input == InputTarget::ModSearch {
         (
@@ -7065,15 +7530,15 @@ fn render_mods(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     } else {
         (format!("[ {} {} ]", icon, app.mod_search.trim()), false)
     };
-    f.render_widget(Paragraph::new(text).style(chip_style(c, active)), parts[0]);
-    app.mod_search_rect = Some(parts[0]);
+    f.render_widget(Paragraph::new(text).style(chip_style(c, active)), parts[1]);
+    app.mod_search_rect = Some(parts[1]);
     let sections = app.sections();
-    let (lines, index) = form_lines(&sections, app.list_selected, parts[1].width as usize, c);
+    let (lines, index) = form_lines(&sections, app.list_selected, parts[2].width as usize, c);
     app.row_count = index;
     if app.list_selected >= app.row_count {
         app.list_selected = app.row_count.saturating_sub(1);
     }
-    paint_lines(f, app, parts[1], lines);
+    paint_lines(f, app, parts[2], lines);
 }
 
 /// Properties — pinned header, pinned advanced switch, then the grouped
@@ -7089,7 +7554,7 @@ fn render_props(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     ])
     .split(area);
     let header = Line::from(vec![
-        Span::styled(" Properties", bold(c.accent)),
+        Span::styled(" Server Properties", bold(c.accent)),
         Span::styled(
             format!("   {} key{}", keys, if keys == 1 { "" } else { "s" }),
             bold(c.foreground),
@@ -7097,38 +7562,13 @@ fn render_props(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     ]);
     f.render_widget(Paragraph::new(header), parts[0]);
     render_divider(f, parts[1], c);
-    render_props_switch(f, app, parts[2], c);
+    render_advanced_switch(f, app, parts[2], c);
     let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
     app.row_count = index;
     if app.list_selected >= app.row_count {
         app.list_selected = app.row_count.saturating_sub(1);
     }
     paint_lines(f, app, parts[3], lines);
-}
-
-/// Pinned switch at the top of Properties: reveals the less-known settings
-/// inline without leaving the tab.
-fn render_props_switch(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
-    let hidden = app.advanced_keys().len();
-    let (mark, state, state_color) = if app.show_advanced {
-        ("[x]", "on", c.success)
-    } else {
-        ("[ ]", "off", c.muted)
-    };
-    let line = Line::from(vec![
-        Span::styled(" advanced settings", bold(c.accent)),
-        Span::styled(format!("   {} {}", mark, state), bold(state_color)),
-        Span::styled(
-            if app.show_advanced {
-                "   showing all".to_string()
-            } else {
-                format!("   {} hidden", hidden)
-            },
-            style(c.muted),
-        ),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
-    app.advanced_rect = Some(area);
 }
 
 /// Doctor — pinned pass/fail header, check list with status glyphs, and a
@@ -7255,8 +7695,9 @@ fn render_crash(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
             bold(c.accent),
         )
     };
-    let body = page_header(
+    render_form_page(
         f,
+        app,
         area,
         c,
         vec![
@@ -7265,13 +7706,6 @@ fn render_crash(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         ],
         Some(("r: analyze ".into(), bold(c.muted))),
     );
-    let sections = app.sections();
-    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
-    app.row_count = index;
-    if app.list_selected >= app.row_count {
-        app.list_selected = app.row_count.saturating_sub(1);
-    }
-    paint_lines(f, app, body, lines);
 }
 
 /// World inspection — pinned header with world size and the report sections.
@@ -7289,8 +7723,9 @@ fn render_world(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     } else {
         format!("{} missing", report.level)
     };
-    let body = page_header(
+    render_form_page(
         f,
+        app,
         area,
         c,
         vec![
@@ -7299,13 +7734,6 @@ fn render_world(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         ],
         Some(("r: rescan ".into(), bold(c.muted))),
     );
-    let sections = app.sections();
-    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
-    app.row_count = index;
-    if app.list_selected >= app.row_count {
-        app.list_selected = app.row_count.saturating_sub(1);
-    }
-    paint_lines(f, app, body, lines);
 }
 
 /// Server installer — pinned header with preview state and the form sections.
@@ -7323,8 +7751,9 @@ fn render_install(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     } else {
         format!("{} {}", app.install_software.name(), app.install_version)
     };
-    let body = page_header(
+    render_form_page(
         f,
+        app,
         area,
         c,
         vec![
@@ -7334,50 +7763,52 @@ fn render_install(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         ],
         Some(("r: refresh ".into(), bold(c.muted))),
     );
-    let sections = app.sections();
-    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
-    app.row_count = index;
-    if app.list_selected >= app.row_count {
-        app.list_selected = app.row_count.saturating_sub(1);
-    }
-    paint_lines(f, app, body, lines);
 }
 
 /// World import — pinned header with import readiness and report sections.
 fn render_import(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
-    let (state, color) = match (&app.import_error, &app.import_plan) {
-        (Some(err), _) => (format!("error: {}", fit(err.clone(), 44)), bold(c.error)),
-        (_, Some(plan)) if plan.can_import => (
-            format!(
-                "ready · {} file(s) · {}",
-                plan.total_files,
-                backups::human_size(plan.total_bytes)
+    let (state, color) = if app.import_busy {
+        ("importing…".to_string(), bold(c.accent))
+    } else {
+        match (&app.import_error, &app.import_plan) {
+            (Some(err), _) => (format!("error: {}", fit(err.clone(), 44)), bold(c.error)),
+            (_, Some(plan)) if plan.can_import => (
+                format!(
+                    "ready · {} file(s) · {}",
+                    plan.total_files,
+                    backups::human_size(plan.total_bytes)
+                ),
+                bold(c.success),
             ),
-            bold(c.success),
-        ),
-        (_, Some(plan)) => (
-            format!("{} blocking issue(s)", plan.blocking.len()),
-            bold(c.accent),
-        ),
-        _ => ("choose a source".to_string(), bold(c.muted)),
+            (_, Some(plan)) => (
+                format!("{} blocking issue(s)", plan.blocking.len()),
+                bold(c.warning),
+            ),
+            _ if app.import_source.trim().is_empty() => {
+                ("choose a source".to_string(), bold(c.muted))
+            }
+            _ if app.import_target.trim().is_empty() => {
+                ("choose a destination".to_string(), bold(c.muted))
+            }
+            _ => ("scanning…".to_string(), bold(c.accent)),
+        }
     };
-    let body = page_header(
+    let kind = app.import_source_kind();
+    let mut header = vec![
+        Span::styled(" Import", bold(c.accent)),
+        Span::styled(format!("   {}", state), color),
+    ];
+    if area.width >= 80 {
+        header.push(Span::styled(format!("   ·   {}", kind), style(c.muted)));
+    }
+    render_form_page(
         f,
+        app,
         area,
         c,
-        vec![
-            Span::styled(" Import", bold(c.accent)),
-            Span::styled(format!("   {}", state), color),
-        ],
-        Some(("r: refresh ".into(), bold(c.muted))),
+        header,
+        Some(("r: rescan ".into(), bold(c.muted))),
     );
-    let sections = app.sections();
-    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
-    app.row_count = index;
-    if app.list_selected >= app.row_count {
-        app.list_selected = app.row_count.saturating_sub(1);
-    }
-    paint_lines(f, app, body, lines);
 }
 
 /// Safe server updates — pinned header with check state and update sections.
@@ -7401,8 +7832,9 @@ fn render_updates(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     } else {
         ("not checked yet".to_string(), bold(c.muted))
     };
-    let body = page_header(
+    render_form_page(
         f,
+        app,
         area,
         c,
         vec![
@@ -7411,13 +7843,6 @@ fn render_updates(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         ],
         Some(("r: check ".into(), bold(c.muted))),
     );
-    let sections = app.sections();
-    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
-    app.row_count = index;
-    if app.list_selected >= app.row_count {
-        app.list_selected = app.row_count.saturating_sub(1);
-    }
-    paint_lines(f, app, body, lines);
 }
 
 /// Scheduled maintenance — pinned header with next task and form sections.
@@ -7434,8 +7859,9 @@ fn render_maintenance(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         ),
         None => ("all paused".to_string(), bold(c.muted)),
     };
-    let body = page_header(
+    render_form_page(
         f,
+        app,
         area,
         c,
         vec![
@@ -7444,43 +7870,30 @@ fn render_maintenance(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         ],
         Some(("r: reload ".into(), bold(c.muted))),
     );
-    let sections = app.sections();
-    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
-    app.row_count = index;
-    if app.list_selected >= app.row_count {
-        app.list_selected = app.row_count.saturating_sub(1);
-    }
-    paint_lines(f, app, body, lines);
 }
 
 /// Settings — pinned header and grouped key/value form with inline value
 /// dropdowns and action chips.
 fn render_settings(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
-    let sections = app.sections();
     let path = Config::path().to_string_lossy().into_owned();
-    let body = page_header(
+    render_form_page(
         f,
+        app,
         area,
         c,
         vec![
-            Span::styled(" Settings", bold(c.accent)),
+            Span::styled(" App Settings", bold(c.accent)),
             Span::styled(format!("   {}", fit(path, 44)), style(c.muted)),
         ],
-        Some(("Ctrl+S save ".into(), bold(c.muted))),
+        Some(("saved automatically ".into(), bold(c.muted))),
     );
-    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
-    app.row_count = index;
-    if app.list_selected >= app.row_count {
-        app.list_selected = app.row_count.saturating_sub(1);
-    }
-    paint_lines(f, app, body, lines);
 }
 
 /// Setup — pinned header, quick-start guide and clickable action chips.
 fn render_setup(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
-    let sections = app.sections();
-    let body = page_header(
+    render_form_page(
         f,
+        app,
         area,
         c,
         vec![
@@ -7489,12 +7902,6 @@ fn render_setup(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
         ],
         Some(("a: autodetect ".into(), bold(c.muted))),
     );
-    let (lines, index) = form_lines(&sections, app.list_selected, area.width as usize, c);
-    app.row_count = index;
-    if app.list_selected >= app.row_count {
-        app.list_selected = app.row_count.saturating_sub(1);
-    }
-    paint_lines(f, app, body, lines);
 }
 
 fn render_dropdown(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
@@ -7965,6 +8372,16 @@ fn render_confirm(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
     let inner = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).split(rect);
     let buttons = Layout::horizontal([Constraint::Ratio(1, 2); 2]).split(inner[1]);
     app.confirm_rects.clear();
+    let action = app
+        .confirm
+        .as_ref()
+        .map(|(_, action)| action.as_str())
+        .unwrap_or_default();
+    let primary_bg = if confirm_is_destructive(action) {
+        c.error
+    } else {
+        c.accent
+    };
     for (label, yes, r, primary) in [
         ("Yes  (y)", true, buttons[0], true),
         ("No  (n)", false, buttons[1], false),
@@ -7975,7 +8392,7 @@ fn render_confirm(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
                 .alignment(Alignment::Center)
                 .style(if primary {
                     Style::new()
-                        .bg(c.error)
+                        .bg(primary_bg)
                         .fg(c.background)
                         .add_modifier(Modifier::BOLD)
                 } else {
@@ -7984,6 +8401,15 @@ fn render_confirm(f: &mut Frame, app: &mut App, area: Rect, c: &Colors) {
             r,
         );
     }
+}
+
+/// Deletions and restores overwrite data; everything else is a normal action.
+fn confirm_is_destructive(action: &str) -> bool {
+    action.starts_with("restore:")
+        || action.starts_with("mod_delete")
+        || action.starts_with("profile_delete")
+        || action.starts_with("srv_update_rollback")
+        || matches!(action, "force_stop" | "prune" | "reset")
 }
 
 /// What's-new dialog: scrollable release notes with Update/Close buttons.
@@ -8176,9 +8602,22 @@ mod tests {
                 .any(|r| r.action.as_deref() == Some("install_run"))
         );
         assert!(
+            !rows
+                .iter()
+                .any(|r| r.action.as_deref() == Some("install_cleanup")),
+            "cleanup is an advanced control"
+        );
+        assert!(
+            !rows.iter().any(|r| r.label == "Java"),
+            "Java details are hidden in basic mode"
+        );
+        app.action("advanced_toggle");
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
             rows.iter()
                 .any(|r| r.action.as_deref() == Some("install_cleanup"))
         );
+        assert!(rows.iter().any(|r| r.label == "Java"));
         app.commit_field("install:version".into(), "1.20.4".into());
         app.commit_field(
             "install:target".into(),
@@ -8191,6 +8630,10 @@ mod tests {
 
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         assert_eq!(app.view, View::Import);
+        assert!(
+            !app.is_advanced(View::Import),
+            "advanced mode is remembered per page"
+        );
         app.import_source = source.to_string_lossy().into_owned();
         app.import_target = dir.join("imported").to_string_lossy().into_owned();
         app.refresh_import_plan();
@@ -8211,6 +8654,12 @@ mod tests {
             rows.iter()
                 .any(|r| r.action.as_deref() == Some("import_pick_zip"))
         );
+        let basic_titles: Vec<&str> = app.sections().iter().map(|s| s.title).collect();
+        assert!(!basic_titles.contains(&"DIMENSIONS"));
+        app.action("advanced_toggle");
+        let advanced_titles: Vec<&str> = app.sections().iter().map(|s| s.title).collect();
+        assert!(advanced_titles.contains(&"DIMENSIONS"));
+        assert!(advanced_titles.contains(&"MISSING FILES"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8280,6 +8729,12 @@ mod tests {
                 .any(|r| r.label.contains("Paper") && r.value.contains("1.21.1"))
         );
         assert!(
+            !rows.iter().any(|r| r.label == "Sodium"),
+            "per-mod detail is hidden in basic mode"
+        );
+        app.action("advanced_toggle");
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
             rows.iter()
                 .any(|r| r.label == "Sodium" && r.value.contains("0.6.0"))
         );
@@ -8320,12 +8775,207 @@ mod tests {
         );
         app.dropdown = None;
         app.dropdown_kind = DropKind::None;
+        let basic: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            !basic
+                .iter()
+                .any(|r| r.action.as_deref() == Some("sched_warn"))
+        );
+        assert!(
+            !basic
+                .iter()
+                .any(|r| r.action.as_deref() == Some("sched_policy"))
+        );
+        app.action("advanced_toggle");
+        let adv: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            adv.iter()
+                .any(|r| r.action.as_deref() == Some("sched_warn"))
+        );
         app.action("sched_warn");
         assert_eq!(app.dropdown_kind, DropKind::ScheduleWarn);
         app.dropdown = None;
         app.dropdown_kind = DropKind::None;
         app.action("sched_policy");
         assert_eq!(app.dropdown_kind, DropKind::SchedulePolicy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_view_guides_from_empty_to_ready() {
+        let dir = temp_server_dir("import-states");
+        let source = dir.join("source-server");
+        std::fs::create_dir_all(source.join("world/region")).unwrap();
+        std::fs::write(source.join("server.properties"), "level-name=world\n").unwrap();
+        std::fs::write(source.join("eula.txt"), "eula=true\n").unwrap();
+        std::fs::write(source.join("paper-1.20.4-497.jar"), "jar").unwrap();
+        std::fs::write(source.join("world/level.dat"), "level").unwrap();
+        std::fs::write(source.join("world/region/r.0.0.mca"), "region").unwrap();
+
+        let mut app = App::new(Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        app.goto(View::Import);
+        let rows =
+            |app: &App| -> Vec<Row> { app.sections().into_iter().flat_map(|s| s.rows).collect() };
+
+        // Nothing chosen: instructions replace the preview, import is inert.
+        let current = rows(&app);
+        assert!(
+            current
+                .iter()
+                .any(|r| r.value.contains("choose a server folder or ZIP archive"))
+        );
+        assert!(
+            !current
+                .iter()
+                .any(|r| r.action.as_deref() == Some("import_run"))
+        );
+
+        // Source only: preview is scanned automatically, destination blocks.
+        app.import_source = source.to_string_lossy().into_owned();
+        app.refresh_import_plan();
+        let current = rows(&app);
+        assert!(
+            current
+                .iter()
+                .any(|r| r.label == "Software" && r.value == "Paper")
+        );
+        assert!(
+            current
+                .iter()
+                .any(|r| r.label == "Type" && r.value == "server folder")
+        );
+        assert!(
+            !current
+                .iter()
+                .any(|r| r.action.as_deref() == Some("import_run"))
+        );
+        app.start_import();
+        assert!(!app.import_busy, "import must not start while blocked");
+
+        // Destination added: the primary import action becomes available.
+        let target = dir.join("imported");
+        app.commit_field(
+            "import:target".into(),
+            target.to_string_lossy().into_owned(),
+        );
+        let current = rows(&app);
+        let import_row = current
+            .iter()
+            .find(|r| r.action.as_deref() == Some("import_run"))
+            .expect("import action");
+        assert_eq!(import_row.tone, Tone::Primary);
+
+        // ZIP sources are labelled distinctly.
+        app.import_source = dir.join("pack.zip").to_string_lossy().into_owned();
+        let current = rows(&app);
+        assert!(
+            current
+                .iter()
+                .any(|r| r.label == "Type" && r.value == "ZIP archive")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes /tmp/mcctl-views-<WxH>.txt for every view, used by `make snapshot`
+    /// to eyeball layout changes without a real terminal.
+    #[test]
+    #[ignore]
+    fn dump_all_views() {
+        let dir = temp_server_dir("dump-views");
+        let mut app = App::new(Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let views = [
+            View::Dash,
+            View::Console,
+            View::Players,
+            View::Agents,
+            View::Logs,
+            View::Backups,
+            View::Mods,
+            View::Props,
+            View::Doctor,
+            View::Crash,
+            View::World,
+            View::Install,
+            View::Import,
+            View::Updates,
+            View::Maintenance,
+            View::Settings,
+            View::Setup,
+        ];
+        for (w, h) in [(120, 36), (100, 30), (80, 24), (60, 16)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut out = String::new();
+            for view in views {
+                app.goto(view);
+                terminal.draw(|f| render(f, &mut app)).unwrap();
+                let buf = terminal.backend().buffer();
+                out.push_str(&format!("\n===== {:?} =====\n", view));
+                for y in 0..buf.area.height {
+                    for x in 0..buf.area.width {
+                        out.push_str(buf[(x, y)].symbol());
+                    }
+                    out.push('\n');
+                }
+            }
+            std::fs::write(format!("/tmp/mcctl-views-{}x{}.txt", w, h), out).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_view_renders_in_every_theme_and_size() {
+        let dir = temp_server_dir("theme-sweep");
+        let mut app = App::new(Config {
+            server_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let views = [
+            View::Dash,
+            View::Console,
+            View::Players,
+            View::Agents,
+            View::Logs,
+            View::Backups,
+            View::Mods,
+            View::Props,
+            View::Doctor,
+            View::Crash,
+            View::World,
+            View::Install,
+            View::Import,
+            View::Updates,
+            View::Maintenance,
+            View::Settings,
+            View::Setup,
+        ];
+        // Every theme is checked on the busiest views...
+        let busy = [View::Import, View::Updates, View::Maintenance];
+        for theme in themes::names() {
+            app.palette = theme.to_string();
+            let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+            for view in busy {
+                app.goto(view);
+                terminal.draw(|f| render(f, &mut app)).unwrap();
+            }
+        }
+        // ...and every view at wide, medium and narrow sizes.
+        let sizes = [(110, 32), (72, 20), (46, 10)];
+        for theme in ["ansi-dark", "synthwave"] {
+            app.palette = theme.to_string();
+            for (w, h) in sizes {
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                for view in views {
+                    app.goto(view);
+                    terminal.draw(|f| render(f, &mut app)).unwrap();
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9035,8 +9685,8 @@ mod tests {
         assert!(empty.contains("0 saved"));
         assert!(empty.contains("keep"));
         assert!(empty.contains("[ new backup ]"));
-        assert!(empty.contains("[ restore selected ]"));
-        assert!(empty.contains("[ prune old ]"));
+        assert!(empty.contains("[ no backups yet ]"));
+        assert!(empty.contains("[ nothing to prune ]"));
         assert!(empty.contains("no backups yet"));
 
         let two_hours_ago = (Local::now() - chrono::Duration::hours(2))
@@ -9507,17 +10157,30 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let settings = dump(&terminal);
         println!("{}", settings);
-        assert!(settings.contains("Settings"));
+        assert!(settings.contains("App Settings"));
+        assert!(settings.contains("profiles"));
         assert!(settings.contains("server"));
-        assert!(settings.contains("session"));
-        assert!(settings.contains("backups & ui"));
+        assert!(settings.contains("appearance"));
         assert!(settings.contains("Server folder"));
         assert!(settings.contains("Java binary"));
         assert!(settings.contains("Server jar"));
         assert!(settings.contains("Theme"));
         assert!(settings.contains("▾"));
-        // Actions sit below the fold on a 26-row terminal; moving the
-        // selection to the last one must bring both chips into view.
+        assert!(settings.contains("[ reset all settings… ]"));
+        assert!(settings.contains("advanced"));
+        // Session and backup controls live under Advanced, opened on demand.
+        assert!(!settings.contains("JVM arguments"));
+        assert!(!settings.contains("tmux session"));
+        app.action("advanced_toggle");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let settings = dump(&terminal);
+        assert!(settings.contains("session"));
+        assert!(settings.contains("JVM arguments"));
+        assert!(settings.contains("tmux session"));
+        assert!(settings.contains("backups"));
+        let adv_rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(adv_rows.iter().any(|r| r.label == "Backups to keep"));
+        app.action("advanced_toggle");
         let reset_idx = app
             .sections()
             .iter()
@@ -9527,8 +10190,7 @@ mod tests {
         app.list_selected = reset_idx;
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let settings = dump(&terminal);
-        assert!(settings.contains("[ save settings ]"));
-        assert!(settings.contains("[ reset to detected defaults ]"));
+        assert!(settings.contains("[ reset all settings… ]"));
         // Dropdown rows still open their inline options.
         let theme_idx = app
             .sections()
@@ -9573,6 +10235,22 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_keeps_the_active_page_visible_when_short() {
+        let mut app = App::new(Config::default());
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+
+        // The last page scrolls the nav to the bottom...
+        app.goto(View::Setup);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(app.nav_rects.iter().any(|(view, _)| *view == View::Setup));
+
+        // ...and a page near the top scrolls it back up.
+        app.goto(View::Console);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(app.nav_rects.iter().any(|(view, _)| *view == View::Console));
+    }
+
+    #[test]
     fn sidebar_groups_and_active_row() {
         let mut app = App::new(Config::default());
         app.goto(View::Dash);
@@ -9594,8 +10272,12 @@ mod tests {
         assert!(text.contains("mcctl"));
         assert!(text.contains("main"));
         assert!(text.contains("server"));
+        assert!(text.contains("diagnostics"));
+        assert!(text.contains("lifecycle"));
         assert!(text.contains("system"));
         assert!(text.contains("Dashboard"));
+        assert!(text.contains("Properties"));
+        assert!(text.contains("App Settings"));
         assert!(text.contains("Setup"));
         assert_eq!(app.nav_rects.len(), NAV.len());
 
@@ -9606,7 +10288,7 @@ mod tests {
             .find(|(view, _)| *view == View::Dash)
             .unwrap();
         let buf = terminal.backend().buffer();
-        assert_eq!(buf[(dash_rect.x, dash_rect.y)].symbol(), "▏");
+        assert_eq!(buf[(dash_rect.x, dash_rect.y)].symbol(), "▌");
         assert_eq!(
             buf[(dash_rect.x + 2, dash_rect.y)].bg,
             Color::Rgb(0x1A, 0x0B, 0x3D)
@@ -9695,6 +10377,7 @@ mod tests {
     fn settings_edits_target_real_config_keys() {
         let mut app = App::new(Config::default());
         app.goto(View::Settings);
+        app.action("advanced_toggle");
         let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
         for (label, action, key) in [
             ("Server folder", "set_server_dir", "server_dir"),
@@ -10232,7 +10915,7 @@ mod tests {
             y: bar.y,
         });
         assert!(app.dropdown.is_none(), "the switch must not open a popup");
-        assert!(app.show_advanced);
+        assert!(app.is_advanced(View::Props));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let sections = app.sections();
         assert!(sections.iter().any(|s| s.title == "ADVANCED"));
@@ -10247,7 +10930,57 @@ mod tests {
             x: bar.x + 5,
             y: bar.y,
         });
-        assert!(!app.show_advanced);
+        assert!(!app.is_advanced(View::Props));
+    }
+
+    #[test]
+    fn advanced_is_remembered_per_page_and_reset_confirms() {
+        let mut app = App::new(Config::default());
+        app.goto(View::Settings);
+        let basic: Vec<&str> = app.sections().iter().map(|s| s.title).collect();
+        assert!(!basic.contains(&"SESSION"));
+        app.action("advanced_toggle");
+        assert!(app.is_advanced(View::Settings));
+        let advanced: Vec<&str> = app.sections().iter().map(|s| s.title).collect();
+        assert!(advanced.contains(&"SESSION"));
+
+        // Another page keeps its own Basic/Advanced choice.
+        app.goto(View::Props);
+        assert!(!app.is_advanced(View::Props));
+        app.goto(View::Settings);
+        assert!(app.is_advanced(View::Settings));
+
+        // Reset is destructive and asks before touching settings.
+        app.action("reset");
+        let (question, action) = app.confirm.clone().expect("reset must confirm");
+        assert_eq!(action, "reset");
+        assert!(question.to_lowercase().contains("reset"));
+        assert!(confirm_is_destructive(&action));
+        app.confirm_action(false);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn backups_advanced_reveals_storage_controls() {
+        let mut app = App::new(Config::default());
+        app.goto(View::Backups);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(app.advanced_rect.is_some());
+        let basic: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(!basic.iter().any(|r| r.label == "Backup folder"));
+        app.action("advanced_toggle");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let rows: Vec<Row> = app.sections().into_iter().flat_map(|s| s.rows).collect();
+        assert!(
+            rows.iter()
+                .any(|r| r.action.as_deref() == Some("set_backup_dir"))
+        );
+        assert!(rows.iter().any(|r| r.label == "Backups to keep"));
+        // Storage rows are reachable by keyboard and drawn in the frame.
+        app.list_selected = app.row_count - 1;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert_eq!(app.list_selected, app.row_count - 1);
     }
 
     #[test]

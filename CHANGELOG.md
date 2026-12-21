@@ -2,6 +2,34 @@
 
 Notable changes for mcctl. Versions follow semver.
 
+## [1.4.0] - 2026-12-21
+
+### Added
+
+- Server tooling: crash analysis, world inspection, installer, import from a
+  server folder or ZIP, safe updates with rollback points, and scheduled
+  maintenance.
+- Per-page Basic/Advanced disclosure with a shared pinned switch (`a` or
+  click) on Properties, App Settings, Backups, Mods, World, Install, Import,
+  Updates and Maintenance. Safety warnings and blocking errors stay visible in
+  Basic mode.
+
+### Changed
+
+- Sidebar regrouped into main, server, diagnostics, lifecycle and system.
+  Configuration is now Properties (still `8`); Settings is now App Settings
+  (still `0`). All existing shortcuts are unchanged.
+- App Settings edits now save automatically; the header says so and `Ctrl+S`
+  still forces a save.
+- Backups actions use clearer labels (`delete old backups`), and footers show
+  the current page's `a: advanced` hint.
+
+### Fixed
+
+- Reset settings now asks for confirmation before discarding configuration.
+- Removed the misleading save-settings chip and redundant Import destination
+  action; custom Mods and Backups renderers now show the advanced switch.
+
 ## [1.3.0] - 2026-12-20
 
 ### Added

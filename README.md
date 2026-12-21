@@ -12,7 +12,7 @@ mcctl is a fast terminal UI for managing a Minecraft server: status, players, co
 - **Server control** — start, stop, restart and send console commands.
 - **Logs** — level filters, search, pause and follow.
 - **Backups** — create, restore and prune.
-- **Properties** — edit `server.properties` with readable names and inline dropdowns.
+- **Properties** — edit `server.properties` with readable names, inline dropdowns and a Basic/Advanced switch for technical keys.
 - **Agents** — finds tunnel and proxy processes (playit, ngrok, cloudflared, FRP, SSH, ...) and copies your public URL.
 - **Native pickers** — choose the server icon, server folder, backup folder or Java binary in the system dialog.
 - **Doctor** — checks Java, EULA, world, tmux/RCON and config.
@@ -73,15 +73,16 @@ mcctl-rs --version
 
 | Key | Action |
 | --- | --- |
-| `1`-`9`, `0`, `s` | Switch views: Dashboard, Console, Players, Agents, Logs, Backups, Mods, Properties, Doctor, Settings, Setup |
+| `1`-`9`, `0` | Switch views: Dashboard, Console, Players, Agents, Logs, Backups, Mods, Properties, Doctor, App Settings |
+| `w` `i` `m` `u` `t` `c` `s` | Switch views: World, Install, Import, Updates, Maintenance, Crash, Setup |
 | `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` | Move selection |
 | `Enter` | Run action, open view, send command, choose dropdown value |
 | `Tab` | Complete console command |
-| `a` | Toggle advanced properties (or autodetect server folder in Setup) |
-| `c` / `r` | Backups: new backup · Agents: rescan · Doctor: rerun |
+| `a` | Toggle Basic/Advanced on the current page (or autodetect the server folder in Setup) |
+| `c` / `r` | Backups: new backup · Agents: rescan · Doctor: rerun · Crash: re-analyze |
 | `Esc` | Close dropdown or modal, leave console input |
 | `Ctrl+T` | Cycle theme |
-| `Ctrl+S` | Save settings |
+| `Ctrl+S` | Force-save settings (edits already save automatically) |
 | `Ctrl+C` | Quit |
 | Mouse wheel | Free scroll (scrolls an open dropdown first) |
 
@@ -90,7 +91,7 @@ mcctl-rs --version
 Linux: `~/.config/mcctl/config.json`
 Windows: `%APPDATA%\mcctl\config.json`
 
-The file is read at startup and written from Settings (`Ctrl+S`, or the save action).
+The file is read at startup. Changes made in App Settings are saved automatically; `Ctrl+S` also forces a save.
 
 On Windows the server runs as a detached process and console commands use RCON, so set `enable-rcon=true` and `rcon.password` in `server.properties`.
 
